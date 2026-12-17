@@ -35,6 +35,7 @@ import {
   type PanelFileRecord,
   readPanelAssetRpc,
   readPanelFileRpc,
+  readPanelMediaRpc,
   runShellRpc,
   watchPanelsSub,
 } from "../shared/contracts";
@@ -161,6 +162,7 @@ function SideDeckCanvas({
 
   const runShell = useRpc(runShellRpc);
   const readAsset = useRpc(readPanelAssetRpc);
+  const readMedia = useRpc(readPanelMediaRpc);
   const appendTimeline = useRpc(appendTimelineRpc);
   const getPanelGuide = useRpc(getPanelGuideRpc);
 
@@ -752,6 +754,7 @@ function SideDeckCanvas({
               onRefreshData: refreshData,
               runShell,
               readAsset,
+              readMedia,
             }}
           />
 

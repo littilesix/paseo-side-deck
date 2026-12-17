@@ -17,10 +17,11 @@ SideDeck 自动扫描当前工作区（根目录、`.paseo/`、`.paseo/panels/`�
 - 项目含 `.panel` 时自动告知会话：控制是否启用按需 `appendSystemPrompt` 注入（默认开启）。
 - 全局 `.panel` 目录：自定义跨工作区面板的扫描目录（默认 `~/.paseo/panels/`）。
 - 默认命令超时（秒）：控制 `sh:` 动作的默认超时时间（5 至 3600 秒，默认 120 秒）。
+- 额外允许预览的本地媒体目录：可选，逗号或换行分隔；留空时仅允许预览工作区与面板目录内的本地图片与音视频。
 
 ## 能力、数据访问与限制
 
-- 支持原生 Markdown、指标卡、行内徽章与进度条、横向按钮组、表单控件（`input`、`textarea`、`password`、`number`、`select`、`list`、`toggle`、`range`）、条件块（`:::if` / `:::elif` / `:::else`）、折叠分组、多视图输出区（`text`、`markdown`、`table`、`badge`、`html`，支持 `from=data.<key>` 绑定数据源自动刷新）、多步 `actions` 管道与支持双向 `postMessage` 通信的沙箱 `html-frame`。
+- 支持原生 Markdown、指标卡、行内徽章与进度条、横向按钮组、表单控件（`input`、`textarea`、`password`、`number`、`select`、`list`、`toggle`、`range`）、条件块（`:::if` / `:::elif` / `:::else`）、折叠分组、多视图输出区（`text`、`markdown`、`table`、`badge`、`html`、`image`、`video`、`audio`、`media`，支持 `from=data.<key>` 绑定数据源自动刷新及多图画廊）、独立媒体块（`:::image`、`:::video`、`:::audio`、`:::media`）、多步 `actions` 管道与支持 `allow`/`connect` CSP 白名单及双向 `postMessage` 通信的沙箱 `html-frame`。
 - 支持会话交互动作（`send`、`send(queue)`、`send(interrupt)`、`insert`、`draft`、`agent`、`timeline`）、本机 daemon 命令执行（`sh`）、工作区跳转（`open`）、状态预设（`set`）与按字段定点刷新（`refresh`）。
-- 数据读取与去向：SideDeck 仅读取当前工作区、面板目录或全局面板目录内的 `.panel` 文件与本地 HTML 资源。通过 `send` 按钮发送的文本、路由到 `-> send` 的命令输出以及项目含 `.panel` 时的精简 `appendSystemPrompt` 说明会发往当前会话对应的模型 Provider；`timeline` 动作写入的卡片保存在 Paseo 会话历史中。插件自身不发起外部网络请求，也不下载或安装任何外部软件。
+- 数据读取与去向：SideDeck 仅读取当前工作区、面板目录、全局面板目录或用户显式配置的额外媒体目录内的 `.panel` 文件、本地 HTML 资源与媒体文件；远程 HTTPS 媒体链接及 `html-frame` 声明的 `allow`/`connect` 域名由客户端在 Paseo 沙箱 CSP 内直接加载。通过 `send` 按钮发送的文本、路由到 `-> send` 的命令输出以及项目含 `.panel` 时的精简 `appendSystemPrompt` 说明会发往当前会话对应的模型 Provider；`timeline` 动作写入的卡片保存在 Paseo 会话历史中。插件服务端自身不发起外部网络请求，也不下载或安装任何外部软件。
 - 权限与边界：`.panel` 文件中声明的 Shell 命令（`sh:`、`data:`、`list(...)`）会在 daemon 主机上以当前 daemon 用户权限无沙箱运行，请仅在受信任的仓库中使用 `.panel` 文件。

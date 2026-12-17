@@ -2,7 +2,7 @@ import { watch, type FSWatcher } from "node:fs";
 import { mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { PanelFileRecord } from "../shared/contracts";
+import type { MediaKind, PanelFileRecord } from "../shared/contracts";
 import {
   getGlobalStarterPanel,
   getWorkspaceStarterPanel,
@@ -10,6 +10,51 @@ import {
 
 const MAX_PANEL_BYTES = 512 * 1024;
 const MAX_ASSET_BYTES = 2 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 16 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 12 * 1024 * 1024;
+
+const MEDIA_EXT_MAP: Record<string, { kind: MediaKind; mimeType: string; maxBytes: number }> = {
+  ".png": { kind: "image", mimeType: "image/png", maxBytes: MAX_IMAGE_BYTES },
+  ".jpg": { kind: "image", mimeType: "image/jpeg", maxBytes: MAX_IMAGE_BYTES },
+  ".jpeg": { kind: "image", mimeType: "image/jpeg", maxBytes: MAX_IMAGE_BYTES },
+  ".gif": { kind: "image", mimeType: "image/gif", maxBytes: MAX_IMAGE_BYTES },
+  ".webp": { kind: "image", mimeType: "image/webp", maxBytes: MAX_IMAGE_BYTES },
+  ".svg": { kind: "image", mimeType: "image/svg+xml", maxBytes: MAX_IMAGE_BYTES },
+  ".bmp": { kind: "image", mimeType: "image/bmp", maxBytes: MAX_IMAGE_BYTES },
+  ".avif": { kind: "image", mimeType: "image/avif", maxBytes: MAX_IMAGE_BYTES },
+  ".ico": { kind: "image", mimeType: "image/x-icon", maxBytes: MAX_IMAGE_BYTES },
+  ".mp4": { kind: "video", mimeType: "video/mp4", maxBytes: MAX_VIDEO_BYTES },
+  ".m4v": { kind: "video", mimeType: "video/mp4", maxBytes: MAX_VIDEO_BYTES },
+  ".webm": { kind: "video", mimeType: "video/webm", maxBytes: MAX_VIDEO_BYTES },
+  ".mov": { kind: "video", mimeType: "video/quicktime", maxBytes: MAX_VIDEO_BYTES },
+  ".ogv": { kind: "video", mimeType: "video/ogg", maxBytes: MAX_VIDEO_BYTES },
+  ".mp3": { kind: "audio", mimeType: "audio/mpeg", maxBytes: MAX_AUDIO_BYTES },
+  ".wav": { kind: "audio", mimeType: "audio/wav", maxBytes: MAX_AUDIO_BYTES },
+  ".m4a": { kind: "audio", mimeType: "audio/mp4", maxBytes: MAX_AUDIO_BYTES },
+  ".ogg": { kind: "audio", mimeType: "audio/ogg", maxBytes: MAX_AUDIO_BYTES },
+  ".opus": { kind: "audio", mimeType: "audio/ogg", maxBytes: MAX_AUDIO_BYTES },
+  ".aac": { kind: "audio", mimeType: "audio/aac", maxBytes: MAX_AUDIO_BYTES },
+  ".flac": { kind: "audio", mimeType: "audio/flac", maxBytes: MAX_AUDIO_BYTES },
+};
+
+function expandHomePath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed === "~") return os.homedir();
+  if (trimmed.startsWith("~/")) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return path.resolve(trimmed);
+}
+
+export function parseExtraMediaDirs(raw?: string): string[] {
+  if (!raw) return [];
+  return raw
+    .split(/[\n,;]+/)
+    .map((entry) => expandHomePath(entry))
+    .filter(Boolean);
+}
 
 export function resolveGlobalPanelsDir(configuredDir?: string): string {
   const trimmed = configuredDir?.trim();
@@ -237,6 +282,91 @@ export async function readPanelAsset(input: {
   }
   const content = await readFile(resolvedPath, "utf8");
   return { content, resolvedPath };
+}
+
+export async function readPanelMedia(input: {
+  baseDir: string;
+  workspaceDir: string;
+  configuredGlobalDir?: string;
+  extraMediaDirs?: string;
+  src: string;
+}): Promise<{
+  resolvedPath: string;
+  fileName: string;
+  kind: MediaKind;
+  mimeType: string;
+  sizeBytes: number;
+  maxBytes: number;
+  tooLarge: boolean;
+  dataUrl: string | null;
+}> {
+  const trimmed = input.src.trim();
+  let resolvedPath: string;
+  if (trimmed.startsWith("~/")) {
+    resolvedPath = path.join(os.homedir(), trimmed.slice(2));
+  } else if (path.isAbsolute(trimmed)) {
+    resolvedPath = path.resolve(trimmed);
+  } else {
+    const candidateBase = path.resolve(input.baseDir, trimmed);
+    try {
+      await stat(candidateBase);
+      resolvedPath = candidateBase;
+    } catch {
+      resolvedPath = path.resolve(input.workspaceDir, trimmed);
+    }
+  }
+
+  const ext = path.extname(resolvedPath).toLowerCase();
+  const mediaMeta = MEDIA_EXT_MAP[ext];
+  if (!mediaMeta) {
+    throw new Error(`Unsupported media file extension: ${ext || "(none)"}`);
+  }
+
+  const allowedRoots = [
+    input.baseDir,
+    input.workspaceDir,
+    resolveGlobalPanelsDir(input.configuredGlobalDir),
+    path.join(os.homedir(), ".paseo", "panels"),
+    ...parseExtraMediaDirs(input.extraMediaDirs),
+  ].filter(Boolean);
+
+  const allowed = await isPathWithinRoots(resolvedPath, allowedRoots);
+  if (!allowed) {
+    throw new Error(
+      `Access denied: media path is outside allowed workspace/panel/media directories`,
+    );
+  }
+
+  const st = await stat(resolvedPath);
+  if (!st.isFile()) {
+    throw new Error(`Media path is not a file: ${resolvedPath}`);
+  }
+
+  const fileName = path.basename(resolvedPath);
+  if (st.size > mediaMeta.maxBytes) {
+    return {
+      resolvedPath,
+      fileName,
+      kind: mediaMeta.kind,
+      mimeType: mediaMeta.mimeType,
+      sizeBytes: st.size,
+      maxBytes: mediaMeta.maxBytes,
+      tooLarge: true,
+      dataUrl: null,
+    };
+  }
+
+  const buf = await readFile(resolvedPath);
+  return {
+    resolvedPath,
+    fileName,
+    kind: mediaMeta.kind,
+    mimeType: mediaMeta.mimeType,
+    sizeBytes: st.size,
+    maxBytes: mediaMeta.maxBytes,
+    tooLarge: false,
+    dataUrl: `data:${mediaMeta.mimeType};base64,${buf.toString("base64")}`,
+  };
 }
 
 export async function readSinglePanelFile(input: {

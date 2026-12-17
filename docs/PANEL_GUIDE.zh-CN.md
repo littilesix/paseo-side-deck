@@ -258,14 +258,32 @@ smart-review:
 :::output #report title="报告" view=markdown
 :::output #tbl title="实时服务表" from=data.services view=table
 :::output #status title="状态" from=data.health view=badge
-:::output #card title="富文本" view=html height=180
+:::output #card title="富文本" view=html height=180 allow="https://cdn.example.com"
+:::output #img title="最新成图" view=image height=220
+:::output #vid title="成片预览" view=video height=240
+:::output #gallery title="近期产物" from=data.renders view=image height=150
 ```
 
 - `view=text`（默认）：等宽流式滚动日志，自带停止、复制、插入输入框、清空按钮。
 - `view=markdown`：使用 Paseo 原生 Markdown 渲染器展示。
 - `view=table`：自动解析 Tab / `|` / 多空格分隔的表格文本。
 - `view=badge`：按输出文本自动配色显示状态徽章。
-- `view=html`：在安全沙箱 `<HtmlFrame>` 中渲染命令输出的 HTML。
+- `view=html`：在安全沙箱 `<HtmlFrame>` 中渲染命令输出的 HTML（支持 `allow="https://..."` 和 `connect="https://..."` 配置外链资源白名单）。
+- `view=image` / `view=video` / `view=audio` / `view=media`：将命令输出或 `from=data.<key>` 中的本地文件路径 / HTTPS URL 直接渲染为图片、视频或音频。多行图片输出会自动排成双列缩略图画廊，点击图片可弹窗放大查看。本地文件内嵌大小上限为图片/音频 12 MB、视频 16 MB（超限会显示「打开」按钮；HTTPS 远程视频不限大小）。
+
+### 独立媒体展示指令（`:::image` / `:::video` / `:::audio` / `:::media`）
+
+单行指令（**不要写闭合 `:::`**），`src` / `title` / `caption` / `poster` 均支持 `{{...}}` 模板插值：
+
+```markdown
+:::image ./assets/preview.png title="最新渲染" height=220 fit=contain
+:::image src="{{data.latest_img}}" caption="分支：{{data.branch}}"
+:::video src="https://example.com/demo.mp4" title="视频预览" height=240 poster="./thumb.jpg" muted loop
+:::audio src="./voice.mp3" title="语音试听"
+:::media src="{{state.preview_path}}" title="自动识别媒体" height=220
+```
+
+> 本地媒体默认允许读取工作区、面板目录与全局面板目录内的文件；如需预览工作区外的目录（如 `~/Pictures`、`~/Movies`），可在「设置 → 插件 → SideDeck → 额外允许预览的本地媒体目录」中按需添加。
 
 ---
 
@@ -275,7 +293,7 @@ smart-review:
 
 ### 内联 HTML 或引用外部文件
 ````markdown
-```html-frame height=200
+```html-frame height=200 allow="https://cdn.example.com" connect="https://api.example.com"
 <div>当前会话：{{agent.model}}</div>
 ```
 
@@ -283,6 +301,9 @@ smart-review:
 src: ./widgets/dashboard.html
 ```
 ````
+
+- `allow="..."`（别名 `resources="..."`）：空格或逗号分隔的 `https://host[:port][/path/]` 白名单，透传给 Paseo `<HtmlFrame>` 的 `csp.resourceDomains`，放行外部图片、视频、音频、字体或脚本。
+- `connect="..."`：空格或逗号分隔的 `https://...` / `wss://...` 白名单，透传给 `csp.connectDomains`。
 
 ### 双向 `postMessage` 协议
 

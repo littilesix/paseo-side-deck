@@ -31,6 +31,8 @@ function collectStats(nodes, out) {
       }
     } else if (node.type === "output") {
       out.definedOutputs.add(node.id);
+    } else if (node.type === "media") {
+      out.media += 1;
     } else if (node.type === "html-frame") {
       out.htmlFrames += 1;
     } else if (node.type === "conditional") {
@@ -63,6 +65,7 @@ for (const rawFile of files) {
   const stats = {
     buttons: 0,
     controls: 0,
+    media: 0,
     htmlFrames: 0,
     usedActions: new Set(),
     definedOutputs: new Set(),
@@ -113,6 +116,7 @@ for (const rawFile of files) {
       buttons: stats.buttons,
       actions: Object.keys(parsed.actions).length,
       outputs: stats.definedOutputs.size,
+      media: stats.media,
       htmlFrames: stats.htmlFrames,
     },
     errors,
@@ -129,7 +133,7 @@ if (jsonMode) {
     if (r.summary) {
       const s = r.summary;
       console.log(
-        `  title=${r.meta?.title ?? "(none)"} data=${s.dataSources} state=${s.stateKeys} controls=${s.controls} buttons=${s.buttons} actions=${s.actions} outputs=${s.outputs} html=${s.htmlFrames}`,
+        `  title=${r.meta?.title ?? "(none)"} data=${s.dataSources} state=${s.stateKeys} controls=${s.controls} buttons=${s.buttons} actions=${s.actions} outputs=${s.outputs} media=${s.media} html=${s.htmlFrames}`,
       );
     }
     for (const err of r.errors) {

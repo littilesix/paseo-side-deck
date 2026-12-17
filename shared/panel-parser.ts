@@ -124,7 +124,16 @@ export interface DataSourceDef {
   cwd?: string;
 }
 
-export type OutputViewMode = "text" | "markdown" | "table" | "badge" | "html";
+export type OutputViewMode =
+  | "text"
+  | "markdown"
+  | "table"
+  | "badge"
+  | "html"
+  | "image"
+  | "video"
+  | "audio"
+  | "media";
 
 export type PanelNode =
   | { type: "markdown"; content: string }
@@ -150,6 +159,21 @@ export type PanelNode =
       view: OutputViewMode;
       maxHeight?: number;
       from?: string;
+      resourceDomains?: string[];
+      connectDomains?: string[];
+    }
+  | {
+      type: "media";
+      kind: "image" | "video" | "audio" | "auto";
+      src: string;
+      title?: string;
+      caption?: string;
+      poster?: string;
+      height?: number;
+      fit: "contain" | "cover";
+      loop?: boolean;
+      muted?: boolean;
+      autoplay?: boolean;
     }
   | {
       type: "html-frame";
@@ -157,6 +181,8 @@ export type PanelNode =
       src?: string;
       height?: number;
       autoHeight: boolean;
+      resourceDomains?: string[];
+      connectDomains?: string[];
     };
 
 export interface ParsedPanel {
@@ -994,12 +1020,33 @@ function parseMetricLine(rawLine: string): MetricDef | null {
   return { label, value: rest };
 }
 
+function parseDomainList(raw?: string): string[] | undefined {
+  if (!raw) return undefined;
+  const list = raw
+    .split(/[\s,]+/)
+    .map((item) => stripQuotes(item).trim())
+    .filter(Boolean);
+  return list.length > 0 ? Array.from(new Set(list)) : undefined;
+}
+
+function extractAttrValue(rest: string, names: string[]): string | undefined {
+  const pattern = new RegExp(
+    `\\b(?:${names.join("|")})=(?:"([^"]*)"|'([^']*)'|(\\S+))`,
+    "i",
+  );
+  const match = pattern.exec(rest);
+  if (!match) return undefined;
+  return (match[1] ?? match[2] ?? match[3])?.trim();
+}
+
 function parseOutputHeader(rest: string): {
   id: string;
   title?: string;
   view: OutputViewMode;
   maxHeight?: number;
   from?: string;
+  resourceDomains?: string[];
+  connectDomains?: string[];
 } {
   let id = "default";
   let title: string | undefined;
@@ -1010,19 +1057,76 @@ function parseOutputHeader(rest: string): {
   const idMatch = /#([a-zA-Z0-9_-]+)/.exec(rest);
   if (idMatch) id = idMatch[1];
 
-  const viewMatch = /\bview=(text|markdown|table|badge|html)\b/i.exec(rest);
+  const viewMatch = /\bview=(text|markdown|table|badge|html|image|video|audio|media)\b/i.exec(rest);
   if (viewMatch) view = viewMatch[1].toLowerCase() as OutputViewMode;
 
   const heightMatch = /\bheight=(\d+)\b/i.exec(rest);
   if (heightMatch) maxHeight = Number(heightMatch[1]);
 
-  const fromMatch = /\b(?:from|source)=(?:"([^"]+)"|'([^']+)'|(\S+))/i.exec(rest);
-  if (fromMatch) from = (fromMatch[1] ?? fromMatch[2] ?? fromMatch[3])?.trim();
+  from = extractAttrValue(rest, ["from", "source"]);
+  title = extractAttrValue(rest, ["title"]);
+  const resourceDomains = parseDomainList(extractAttrValue(rest, ["allow", "resources"]));
+  const connectDomains = parseDomainList(extractAttrValue(rest, ["connect"]));
 
-  const titleMatch = /\btitle=(?:"([^"]+)"|'([^']+)'|(\S+))/i.exec(rest);
-  if (titleMatch) title = titleMatch[1] ?? titleMatch[2] ?? titleMatch[3];
+  return { id, title, view, maxHeight, from, resourceDomains, connectDomains };
+}
 
-  return { id, title, view, maxHeight, from };
+function parseMediaDirective(
+  kind: "image" | "video" | "audio" | "auto",
+  rest: string,
+  diagnostics: string[],
+): Extract<PanelNode, { type: "media" }> | null {
+  let src = extractAttrValue(rest, ["src", "url", "from"]);
+  const title = extractAttrValue(rest, ["title"]);
+  const caption = extractAttrValue(rest, ["caption", "alt"]);
+  const poster = extractAttrValue(rest, ["poster"]);
+  const heightRaw = extractAttrValue(rest, ["height"]);
+  const fitRaw = extractAttrValue(rest, ["fit"])?.toLowerCase();
+  const height = heightRaw && /^\d+$/.test(heightRaw) ? Number(heightRaw) : undefined;
+  const fit: "contain" | "cover" = fitRaw === "cover" ? "cover" : "contain";
+
+  // Remove key=value pairs so we can detect a shorthand positional src and bare boolean flags
+  const withoutKv = rest
+    .replace(/\b(?:src|url|from|title|caption|alt|poster|height|fit)=(?:"[^"]*"|'[^']*'|\S+)/gi, " ")
+    .trim();
+
+  const loop = /\bloop\b/i.test(withoutKv);
+  const muted = /\bmuted\b/i.test(withoutKv);
+  const autoplay = /\bautoplay\b/i.test(withoutKv);
+
+  if (!src && withoutKv) {
+    const cleaned = withoutKv.replace(/\b(?:loop|muted|autoplay)\b/gi, " ").trim();
+    if (cleaned) {
+      const quoted = /^"([^"]+)"|^'([^']+)'/.exec(cleaned);
+      if (quoted) {
+        src = (quoted[1] ?? quoted[2] ?? "").trim();
+      } else if (cleaned.startsWith("{{")) {
+        const endExpr = cleaned.indexOf("}}");
+        src = endExpr !== -1 ? cleaned.slice(0, endExpr + 2).trim() : cleaned;
+      } else {
+        src = cleaned.split(/\s+/)[0]?.trim();
+      }
+    }
+  }
+
+  if (!src) {
+    diagnostics.push(`:::${kind === "auto" ? "media" : kind} directive is missing src`);
+    return null;
+  }
+
+  return {
+    type: "media",
+    kind,
+    src,
+    title,
+    caption,
+    poster,
+    height,
+    fit,
+    loop: loop || undefined,
+    muted: muted || undefined,
+    autoplay: autoplay || undefined,
+  };
 }
 
 function parseActionsBlock(
@@ -1405,6 +1509,8 @@ function parseBlockLines(
       if (infoLower.startsWith("html-frame") || infoLower.startsWith("html!")) {
         flushMd();
         const heightMatch = /\bheight=(\d+)/i.exec(info);
+        const fenceAllow = parseDomainList(extractAttrValue(info, ["allow", "resources"]));
+        const fenceConnect = parseDomainList(extractAttrValue(info, ["connect"]));
         const blockLines: string[] = [];
         i += 1;
         while (i < lines.length && !lines[i].trim().startsWith(fence)) {
@@ -1420,6 +1526,8 @@ function parseBlockLines(
           html: srcMatch ? undefined : body,
           height: heightMatch ? Number(heightMatch[1]) : undefined,
           autoHeight: !heightMatch,
+          resourceDomains: fenceAllow,
+          connectDomains: fenceConnect,
         });
         continue;
       }
@@ -1497,6 +1605,21 @@ function parseBlockLines(
         type: "output",
         ...parsedOut,
       });
+      i += 1;
+      continue;
+    }
+
+    // :::image / :::video / :::audio / :::media (always single-line leaf directive)
+    const mediaMatch = /^:::(image|video|audio|media)\b(.*)$/i.exec(trimmed);
+    if (mediaMatch) {
+      flushMd();
+      const rawKind = mediaMatch[1].toLowerCase();
+      const kind: "image" | "video" | "audio" | "auto" =
+        rawKind === "media" ? "auto" : (rawKind as "image" | "video" | "audio");
+      const parsedMedia = parseMediaDirective(kind, mediaMatch[2].trim(), diagnostics);
+      if (parsedMedia) {
+        nodes.push(parsedMedia);
+      }
       i += 1;
       continue;
     }

@@ -22,6 +22,7 @@ export function SideDeckSettingsScreen({ theme }: PluginSurfaceProps) {
   const toast = useToast();
   const [dirDraft, setDirDraft] = useState<string | null>(null);
   const [timeoutDraft, setTimeoutDraft] = useState<string | null>(null);
+  const [mediaDirsDraft, setMediaDirsDraft] = useState<string | null>(null);
 
   if (settings.status === "loading") {
     return (
@@ -57,6 +58,7 @@ export function SideDeckSettingsScreen({ theme }: PluginSurfaceProps) {
   const { values, revision, saving } = settings;
   const effectiveDir = dirDraft ?? values.globalPanelsDir;
   const effectiveTimeout = timeoutDraft ?? String(values.defaultTimeoutSec);
+  const effectiveMediaDirs = mediaDirsDraft ?? values.extraMediaDirs;
 
   const savePatch = async (patch: Partial<typeof values>) => {
     const ok = await settings.save({ ...values, ...patch }, revision);
@@ -101,6 +103,14 @@ export function SideDeckSettingsScreen({ theme }: PluginSurfaceProps) {
             disabled={saving}
             onChangeText={setTimeoutDraft}
           />
+          <SettingsInput
+            label={t("settingsExtraMediaDirsLabel")}
+            hint={t("settingsExtraMediaDirsHint")}
+            initialValue={values.extraMediaDirs}
+            placeholder="~/Pictures, ~/Movies"
+            disabled={saving}
+            onChangeText={setMediaDirsDraft}
+          />
           <SettingsRow label={t("settingsSaveRow")}>
             <Pressable
               accessibilityRole="button"
@@ -112,9 +122,11 @@ export function SideDeckSettingsScreen({ theme }: PluginSurfaceProps) {
                   : values.defaultTimeoutSec;
                 setDirDraft(null);
                 setTimeoutDraft(null);
+                setMediaDirsDraft(null);
                 void savePatch({
                   globalPanelsDir: effectiveDir.trim(),
                   defaultTimeoutSec: clamped,
+                  extraMediaDirs: effectiveMediaDirs.trim(),
                 });
               }}
               style={{

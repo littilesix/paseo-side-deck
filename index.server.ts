@@ -4,6 +4,7 @@ import {
   discoverAllPanels,
   discoverProjectPanels,
   readPanelAsset,
+  readPanelMedia,
   readSinglePanelFile,
   watchAllPanels,
 } from "./server/discovery";
@@ -20,6 +21,7 @@ import {
   listPanelsRpc,
   readPanelAssetRpc,
   readPanelFileRpc,
+  readPanelMediaRpc,
   runShellRpc,
   sidedeckSettings,
   streamShellSub,
@@ -35,6 +37,7 @@ export default function contribute(server: PluginServerContext) {
     injectSystemPrompt: true,
     globalPanelsDir: "",
     defaultTimeoutSec: 120,
+    extraMediaDirs: "",
   };
 
   const applySettings = (
@@ -78,6 +81,16 @@ export default function contribute(server: PluginServerContext) {
       baseDir,
       workspaceDir,
       configuredGlobalDir: cachedSettings.globalPanelsDir,
+      src,
+    });
+  });
+
+  server.handle(readPanelMediaRpc, async ({ baseDir, workspaceDir, src }) => {
+    return readPanelMedia({
+      baseDir,
+      workspaceDir,
+      configuredGlobalDir: cachedSettings.globalPanelsDir,
+      extraMediaDirs: cachedSettings.extraMediaDirs,
       src,
     });
   });

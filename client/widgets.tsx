@@ -4,6 +4,7 @@ type PluginTheme = PluginSurfaceProps["theme"];
 import {
   copyText,
   HtmlFrame,
+  type HtmlFrameCsp,
   type HtmlFrameHandle,
   Icon,
   Markdown,
@@ -13,9 +14,28 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Platform, Pressable, Switch, Text, View } from "react-native";
+import { ActivityIndicator, Image, Platform, Pressable, Switch, Text, View } from "react-native";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
-import type { readPanelAssetRpc, runShellRpc } from "../shared/contracts";
+import type {
+  MediaKind,
+  readPanelAssetRpc,
+  readPanelMediaRpc,
+  runShellRpc,
+} from "../shared/contracts";
+import {
+  buildMediaPlayerHtml,
+  detectMediaKind,
+  extractHttpsOrigin,
+  extractMediaSources,
+  formatBytes,
+  getDisplayMediaName,
+  isDataMediaUrl,
+  isHttpsUrl,
+  isRemoteUrl,
+  isSvgSource,
+  normalizeConnectDomains,
+  normalizeResourceDomains,
+} from "../shared/media";
 import {
   buildRuntimeEnv,
   evaluateExpr,
@@ -39,6 +59,10 @@ import type { SideDeckTranslate } from "./messages";
 import { type OutputChannelState, runtimeStore, type SessionPanelRuntime } from "./runtime-store";
 
 const MONO_FONT = Platform.select({ ios: "Menlo", default: "monospace" });
+// HtmlFrame is a React.forwardRef exotic component (typeof === "object"), not a plain function.
+const HAS_HTML_FRAME = Boolean(
+  HtmlFrame && (typeof HtmlFrame === "function" || typeof HtmlFrame === "object"),
+);
 
 export interface WidgetRenderEnv {
   theme: PluginTheme;
@@ -57,6 +81,9 @@ export interface WidgetRenderEnv {
   readAsset: (
     input: RpcInput<typeof readPanelAssetRpc>,
   ) => Promise<RpcOutput<typeof readPanelAssetRpc>>;
+  readMedia: (
+    input: RpcInput<typeof readPanelMediaRpc>,
+  ) => Promise<RpcOutput<typeof readPanelMediaRpc>>;
 }
 
 function autoDetectTone(rawValue: string, explicitTone?: string): string {
@@ -1174,6 +1201,8 @@ function OutputBlock({
   view,
   maxHeight,
   from,
+  resourceDomains,
+  connectDomains,
   env,
 }: {
   id: string;
@@ -1181,6 +1210,8 @@ function OutputBlock({
   view: OutputViewMode;
   maxHeight?: number;
   from?: string;
+  resourceDomains?: string[];
+  connectDomains?: string[];
   env: WidgetRenderEnv;
 }) {
   const { theme, bucketKey, ctx, runtime, t, onRunSteps, onRefreshData } = env;
@@ -1199,6 +1230,38 @@ function OutputBlock({
     () => (view === "table" && text ? parseSimpleTable(text) : null),
     [text, view],
   );
+  const isMediaView =
+    view === "image" || view === "video" || view === "audio" || view === "media";
+  const mediaItems = useMemo(
+    () => (isMediaView && text ? extractMediaSources(text) : []),
+    [isMediaView, text],
+  );
+  const htmlCsp = useMemo(() => {
+    const res = normalizeResourceDomains(
+      resourceDomains?.map((entry) => interpolateTemplate(entry, ctx)),
+    );
+    const conn = normalizeConnectDomains(
+      connectDomains?.map((entry) => interpolateTemplate(entry, ctx)),
+    );
+    if (!res && !conn) return undefined;
+    const csp: HtmlFrameCsp = {};
+    if (res) csp.resourceDomains = res;
+    if (conn) csp.connectDomains = conn;
+    return csp;
+  }, [connectDomains, ctx, resourceDomains]);
+  const [htmlError, setHtmlError] = useState<string | null>(null);
+  const headerIcon =
+    view === "image"
+      ? "Image"
+      : view === "video"
+        ? "Film"
+        : view === "audio"
+          ? "Volume2"
+          : view === "media"
+            ? "Sparkles"
+            : from
+              ? "Activity"
+              : "Terminal";
 
   return (
     <View
@@ -1226,7 +1289,7 @@ function OutputBlock({
           {running ? (
             <ActivityIndicator size="small" color={theme.colors.accent} />
           ) : (
-            <Icon name={from ? "Activity" : "Terminal"} size={13} color={theme.colors.foregroundMuted} />
+            <Icon name={headerIcon} size={13} color={theme.colors.foregroundMuted} />
           )}
           <Text
             style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}
@@ -1327,8 +1390,59 @@ function OutputBlock({
           <Markdown>{text}</Markdown>
         ) : view === "badge" ? (
           <ToneBadge label={text.trim()} theme={theme} />
-        ) : view === "html" && typeof HtmlFrame === "function" ? (
-          <HtmlFrame html={text} autoHeight={{ min: 80, max: maxHeight ?? 480 }} />
+        ) : view === "html" && HAS_HTML_FRAME ? (
+          <View style={{ gap: 6 }}>
+            <HtmlFrame
+              html={text}
+              csp={htmlCsp}
+              autoHeight={{ min: 80, max: maxHeight ?? 480 }}
+              onError={(err) => setHtmlError(err.message)}
+              onLoad={() => setHtmlError(null)}
+            />
+            {htmlError ? (
+              <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
+                {t("htmlFrameCspWarning", { message: htmlError })}
+              </Text>
+            ) : null}
+          </View>
+        ) : isMediaView ? (
+          mediaItems.length === 0 ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {t("mediaEmpty")}
+            </Text>
+          ) : mediaItems.length > 1 &&
+            (view === "image" ||
+              mediaItems.every((src) => detectMediaKind(src, "auto") === "image")) ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              {mediaItems.map((src, mIdx) => (
+                <View key={`${src}:${mIdx}`} style={{ width: "48%" }}>
+                  <MediaItemView
+                    src={src}
+                    preferredKind={view === "media" ? "auto" : view}
+                    height={Math.min(maxHeight ?? 140, 180)}
+                    fit="cover"
+                    compactTile
+                    extraResourceDomains={htmlCsp?.resourceDomains}
+                    env={env}
+                  />
+                </View>
+              ))}
+            </View>
+          ) : (
+            <View style={{ gap: 8 }}>
+              {mediaItems.map((src, mIdx) => (
+                <MediaItemView
+                  key={`${src}:${mIdx}`}
+                  src={src}
+                  preferredKind={view === "media" ? "auto" : view}
+                  height={maxHeight ?? (view === "audio" ? 60 : 220)}
+                  fit="contain"
+                  extraResourceDomains={htmlCsp?.resourceDomains}
+                  env={env}
+                />
+              ))}
+            </View>
+          )
         ) : view === "table" && tableData ? (
           <ScrollView horizontal style={{ maxHeight: maxHeight ?? 260 }}>
             <View style={{ gap: 4 }}>
@@ -1396,22 +1510,720 @@ function OutputBlock({
   );
 }
 
+type ResolvedMediaState =
+  | { status: "empty" }
+  | { status: "loading" }
+  | { status: "error"; message: string }
+  | {
+      status: "too-large";
+      fileName: string;
+      resolvedPath: string;
+      kind: MediaKind;
+      sizeBytes: number;
+      maxBytes: number;
+    }
+  | {
+      status: "ready";
+      uri: string;
+      resolvedPath: string;
+      fileName: string;
+      kind: MediaKind;
+      mimeType?: string;
+      sizeBytes?: number;
+      isRemote: boolean;
+      isSvg: boolean;
+    };
+
+function useResolvedMedia(
+  rawSrc: string,
+  preferredKind: "image" | "video" | "audio" | "auto",
+  env: WidgetRenderEnv,
+): ResolvedMediaState {
+  const trimmed = rawSrc.trim();
+  const [state, setState] = useState<ResolvedMediaState>(() =>
+    trimmed ? { status: "loading" } : { status: "empty" },
+  );
+
+  useEffect(() => {
+    if (!trimmed) {
+      setState({ status: "empty" });
+      return;
+    }
+    if (isDataMediaUrl(trimmed) || isRemoteUrl(trimmed)) {
+      setState({
+        status: "ready",
+        uri: trimmed,
+        resolvedPath: trimmed,
+        fileName: getDisplayMediaName(trimmed),
+        kind: detectMediaKind(trimmed, preferredKind),
+        isRemote: isRemoteUrl(trimmed),
+        isSvg: isSvgSource(trimmed),
+      });
+      return;
+    }
+
+    let cancelled = false;
+    setState({ status: "loading" });
+    void env
+      .readMedia({
+        baseDir: env.panelDir,
+        workspaceDir: env.workspaceDir,
+        src: trimmed,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        if (res.tooLarge || !res.dataUrl) {
+          setState({
+            status: "too-large",
+            fileName: res.fileName,
+            resolvedPath: res.resolvedPath,
+            kind: res.kind,
+            sizeBytes: res.sizeBytes,
+            maxBytes: res.maxBytes,
+          });
+          return;
+        }
+        setState({
+          status: "ready",
+          uri: res.dataUrl,
+          resolvedPath: res.resolvedPath,
+          fileName: res.fileName,
+          kind: preferredKind === "auto" ? res.kind : preferredKind,
+          mimeType: res.mimeType,
+          sizeBytes: res.sizeBytes,
+          isRemote: false,
+          isSvg: isSvgSource(res.resolvedPath, res.mimeType),
+        });
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setState({
+            status: "error",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [env.panelDir, env.readMedia, env.workspaceDir, preferredKind, trimmed]);
+
+  return state;
+}
+
+function MediaItemView({
+  src,
+  preferredKind,
+  poster,
+  caption,
+  height,
+  fit = "contain",
+  loop,
+  muted,
+  autoplay,
+  compactTile = false,
+  extraResourceDomains,
+  env,
+}: {
+  src: string;
+  preferredKind: "image" | "video" | "audio" | "auto";
+  poster?: string;
+  caption?: string;
+  height?: number;
+  fit?: "contain" | "cover";
+  loop?: boolean;
+  muted?: boolean;
+  autoplay?: boolean;
+  compactTile?: boolean;
+  extraResourceDomains?: readonly string[];
+  env: WidgetRenderEnv;
+}) {
+  const { theme, t, compact, onRunSteps } = env;
+  const toast = useToast();
+  const resolved = useResolvedMedia(src, preferredKind, env);
+  const resolvedPoster = useResolvedMedia(poster ?? "", "image", env);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [imageLoadFailed, setImageLoadFailed] = useState(false);
+  const [frameError, setFrameError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setImageLoadFailed(false);
+    setFrameError(null);
+  }, [src]);
+
+  const openMediaTarget = (targetPath: string, remote: boolean) => {
+    if (remote) {
+      onRunSteps(`media-open:${targetPath}`, [{ kind: "open", target: "url", arg: targetPath }]);
+    } else {
+      onRunSteps(`media-open:${targetPath}`, [{ kind: "open", target: "file", arg: targetPath }]);
+    }
+  };
+
+  if (resolved.status === "empty") {
+    return (
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{t("mediaEmpty")}</Text>
+    );
+  }
+
+  if (resolved.status === "loading") {
+    return (
+      <View
+        style={{
+          padding: 12,
+          borderRadius: 7,
+          backgroundColor: theme.colors.surface0,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+        }}
+      >
+        <ActivityIndicator size="small" color={theme.colors.accent} />
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          {t("mediaLoading")}
+        </Text>
+      </View>
+    );
+  }
+
+  if (resolved.status === "error") {
+    return (
+      <View
+        style={{
+          padding: 10,
+          borderRadius: 7,
+          backgroundColor: theme.colors.surface0,
+          borderWidth: 1,
+          borderColor: `${theme.colors.statusDanger}66`,
+          gap: 4,
+        }}
+      >
+        <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
+          {t("mediaLoadFailed", { message: resolved.message })}
+        </Text>
+        <Text
+          style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontFamily: MONO_FONT }}
+          numberOfLines={1}
+        >
+          {src}
+        </Text>
+      </View>
+    );
+  }
+
+  if (resolved.status === "too-large") {
+    return (
+      <View
+        style={{
+          padding: 10,
+          borderRadius: 7,
+          backgroundColor: theme.colors.surface0,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          gap: 8,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Icon
+            name={
+              resolved.kind === "video"
+                ? "Film"
+                : resolved.kind === "audio"
+                  ? "Volume2"
+                  : "Image"
+            }
+            size={14}
+            color={theme.colors.statusWarning}
+          />
+          <Text style={{ color: theme.colors.foreground, fontSize: 11, flex: 1 }}>
+            {t("mediaTooLarge", {
+              name: resolved.fileName,
+              size: formatBytes(resolved.sizeBytes),
+              limit: formatBytes(resolved.maxBytes),
+            })}
+          </Text>
+        </View>
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => openMediaTarget(resolved.resolvedPath, false)}
+          style={{
+            alignSelf: "flex-start",
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 5,
+            paddingHorizontal: 9,
+            paddingVertical: 5,
+            borderRadius: 6,
+            backgroundColor: theme.colors.surface2,
+          }}
+        >
+          <Icon name="ExternalLink" size={12} color={theme.colors.foreground} />
+          <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "500" }}>
+            {t("mediaOpenExternal")}
+          </Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  const posterUri = resolvedPoster.status === "ready" ? resolvedPoster.uri : undefined;
+  const mediaCsp: HtmlFrameCsp | undefined = (() => {
+    const origins: string[] = [];
+    const srcOrigin = extractHttpsOrigin(resolved.uri);
+    if (srcOrigin) origins.push(srcOrigin);
+    if (posterUri) {
+      const posterOrigin = extractHttpsOrigin(posterUri);
+      if (posterOrigin) origins.push(posterOrigin);
+    }
+    if (extraResourceDomains) {
+      origins.push(...extraResourceDomains);
+    }
+    const normalized = normalizeResourceDomains(origins);
+    return normalized ? { resourceDomains: normalized } : undefined;
+  })();
+
+  const effectiveHeight = height ?? (resolved.kind === "audio" ? 60 : 210);
+
+  const renderFooter = () => (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 6,
+        marginTop: 4,
+      }}
+    >
+      <Text
+        style={{ color: theme.colors.foregroundMuted, fontSize: 10, flex: 1 }}
+        numberOfLines={1}
+      >
+        {caption || resolved.fileName}
+        {resolved.sizeBytes !== undefined ? ` · ${formatBytes(resolved.sizeBytes)}` : ""}
+      </Text>
+      {!compactTile ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("copyOutput")}
+            onPress={() => {
+              void copyText(resolved.resolvedPath)
+                .then(() => toast.show(t("mediaUrlCopied"), { variant: "success" }))
+                .catch(() => toast.error(t("copyFailed")));
+            }}
+            style={{ padding: compact ? 5 : 3 }}
+          >
+            <Icon name="Copy" size={12} color={theme.colors.foregroundMuted} />
+          </Pressable>
+          {!isDataMediaUrl(resolved.resolvedPath) ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("mediaOpenExternal")}
+              onPress={() => openMediaTarget(resolved.resolvedPath, resolved.isRemote)}
+              style={{ padding: compact ? 5 : 3 }}
+            >
+              <Icon name="ExternalLink" size={12} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+
+  if (resolved.kind === "image") {
+    const svgHtml = resolved.isSvg
+      ? buildMediaPlayerHtml({
+          kind: "svg",
+          src: resolved.uri,
+          bgColor: theme.colors.surface0,
+          fgColor: theme.colors.foreground,
+          maxHeight: effectiveHeight,
+        })
+      : null;
+
+    return (
+      <View style={{ gap: 2 }}>
+        {resolved.isSvg && svgHtml && HAS_HTML_FRAME ? (
+          <View
+            style={{
+              borderRadius: 7,
+              overflow: "hidden",
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface0,
+            }}
+          >
+            <HtmlFrame
+              html={svgHtml}
+              csp={mediaCsp}
+              height={effectiveHeight}
+              autoHeight={false}
+              onError={(err) => setFrameError(err.message)}
+              onLoad={() => setFrameError(null)}
+            />
+          </View>
+        ) : imageLoadFailed ? (
+          <View
+            style={{
+              padding: 10,
+              borderRadius: 7,
+              backgroundColor: theme.colors.surface0,
+              borderWidth: 1,
+              borderColor: `${theme.colors.statusDanger}66`,
+              gap: 6,
+            }}
+          >
+            <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
+              {t("mediaLoadFailed", { message: resolved.fileName })}
+            </Text>
+            {!isDataMediaUrl(resolved.resolvedPath) ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => openMediaTarget(resolved.resolvedPath, resolved.isRemote)}
+                style={{
+                  alignSelf: "flex-start",
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderRadius: 5,
+                  backgroundColor: theme.colors.surface2,
+                }}
+              >
+                <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                  {t("mediaOpenExternal")}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("mediaTapToZoom")}
+            onPress={() => setLightboxOpen(true)}
+            style={{
+              borderRadius: 7,
+              overflow: "hidden",
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface0,
+            }}
+          >
+            <Image
+              source={{ uri: resolved.uri }}
+              resizeMode={fit}
+              onError={() => setImageLoadFailed(true)}
+              style={{
+                width: "100%",
+                height: effectiveHeight,
+                backgroundColor: theme.colors.surface0,
+              }}
+            />
+          </Pressable>
+        )}
+
+        {frameError ? (
+          <Text style={{ color: theme.colors.statusWarning, fontSize: 10 }}>
+            {t("htmlFrameCspWarning", { message: frameError })}
+          </Text>
+        ) : null}
+
+        {renderFooter()}
+
+        <Modal
+          title={caption || resolved.fileName || t("mediaPreviewTitle")}
+          icon={<Icon name="Image" size={16} color={theme.colors.accent} />}
+          open={lightboxOpen}
+          onOpenChange={setLightboxOpen}
+        >
+          <Modal.Content contentContainerStyle={{ padding: 14, gap: 12 }}>
+            <Image
+              source={{ uri: resolved.uri }}
+              resizeMode="contain"
+              style={{
+                width: "100%",
+                height: compact ? 340 : 520,
+                borderRadius: 8,
+                backgroundColor: theme.colors.surface0,
+              }}
+            />
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <Text
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: 11,
+                  fontFamily: MONO_FONT,
+                  flex: 1,
+                }}
+                numberOfLines={1}
+              >
+                {resolved.resolvedPath}
+              </Text>
+              <View style={{ flexDirection: "row", gap: 6 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    void copyText(resolved.resolvedPath)
+                      .then(() => toast.show(t("mediaUrlCopied"), { variant: "success" }))
+                      .catch(() => toast.error(t("copyFailed")));
+                  }}
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: 6,
+                    backgroundColor: theme.colors.surface2,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                    {t("copyPath")}
+                  </Text>
+                </Pressable>
+                {!isDataMediaUrl(resolved.resolvedPath) ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setLightboxOpen(false);
+                      openMediaTarget(resolved.resolvedPath, resolved.isRemote);
+                    }}
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 5,
+                      borderRadius: 6,
+                      backgroundColor: theme.colors.accent,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: theme.colors.accentForeground,
+                        fontSize: 11,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {t("mediaOpenExternal")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            </View>
+          </Modal.Content>
+        </Modal>
+      </View>
+    );
+  }
+
+  // Video & Audio via Paseo sandboxed HtmlFrame with automatic HTTPS CSP origin allowlist
+  if (resolved.isRemote && !isHttpsUrl(resolved.uri)) {
+    return (
+      <View
+        style={{
+          padding: 10,
+          borderRadius: 7,
+          backgroundColor: theme.colors.surface0,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          gap: 8,
+        }}
+      >
+        <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
+          {t("mediaHttpsRequired")}
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => openMediaTarget(resolved.resolvedPath, true)}
+          style={{
+            alignSelf: "flex-start",
+            paddingHorizontal: 9,
+            paddingVertical: 5,
+            borderRadius: 6,
+            backgroundColor: theme.colors.surface2,
+          }}
+        >
+          <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+            {t("mediaOpenExternal")}
+          </Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  if (!HAS_HTML_FRAME) {
+    return (
+      <View
+        style={{
+          padding: 10,
+          borderRadius: 7,
+          backgroundColor: theme.colors.surface0,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          gap: 6,
+        }}
+      >
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          {t("htmlFrameUnsupported")}
+        </Text>
+      </View>
+    );
+  }
+
+  const playerHtml = buildMediaPlayerHtml({
+    kind: resolved.kind === "audio" ? "audio" : "video",
+    src: resolved.uri,
+    poster: posterUri,
+    loop,
+    muted,
+    autoplay,
+    bgColor: theme.colors.surface0,
+    fgColor: theme.colors.foreground,
+    maxHeight: effectiveHeight,
+  });
+
+  return (
+    <View style={{ gap: 2 }}>
+      <View
+        style={{
+          borderRadius: 7,
+          overflow: "hidden",
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: resolved.kind === "video" ? "#000000" : theme.colors.surface0,
+        }}
+      >
+        <HtmlFrame
+          html={playerHtml}
+          csp={mediaCsp}
+          height={effectiveHeight}
+          autoHeight={false}
+          onError={(err) => setFrameError(err.message)}
+          onLoad={() => setFrameError(null)}
+        />
+      </View>
+      {frameError ? (
+        <Text style={{ color: theme.colors.statusWarning, fontSize: 10 }}>
+          {t("htmlFrameCspWarning", { message: frameError })}
+        </Text>
+      ) : null}
+      {renderFooter()}
+    </View>
+  );
+}
+
+function MediaBlock({
+  node,
+  env,
+}: {
+  node: Extract<PanelNode, { type: "media" }>;
+  env: WidgetRenderEnv;
+}) {
+  const { theme, ctx } = env;
+  const resolvedSrc = interpolateTemplate(node.src, ctx).trim();
+  const resolvedTitle = node.title ? interpolateTemplate(node.title, ctx).trim() : undefined;
+  const resolvedCaption = node.caption ? interpolateTemplate(node.caption, ctx).trim() : undefined;
+  const resolvedPoster = node.poster ? interpolateTemplate(node.poster, ctx).trim() : undefined;
+  const iconName =
+    node.kind === "video"
+      ? "Film"
+      : node.kind === "audio"
+        ? "Volume2"
+        : node.kind === "image"
+          ? "Image"
+          : "Sparkles";
+
+  return (
+    <View
+      style={{
+        borderColor: theme.colors.border,
+        borderWidth: 1,
+        borderRadius: 9,
+        backgroundColor: theme.colors.surface1,
+        overflow: "hidden",
+      }}
+    >
+      {resolvedTitle ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.border,
+          }}
+        >
+          <Icon name={iconName} size={13} color={theme.colors.foregroundMuted} />
+          <Text
+            style={{
+              color: theme.colors.foreground,
+              fontSize: theme.fontSize?.sm ?? 12,
+              fontWeight: "600",
+              flex: 1,
+            }}
+            numberOfLines={1}
+          >
+            {resolvedTitle}
+          </Text>
+        </View>
+      ) : null}
+      <View style={{ padding: 9 }}>
+        <MediaItemView
+          src={resolvedSrc}
+          preferredKind={node.kind}
+          poster={resolvedPoster}
+          caption={resolvedCaption}
+          height={node.height}
+          fit={node.fit}
+          loop={node.loop}
+          muted={node.muted}
+          autoplay={node.autoplay}
+          env={env}
+        />
+      </View>
+    </View>
+  );
+}
+
 function HtmlFrameWidget({
   html,
   src,
   height,
   autoHeight,
+  resourceDomains,
+  connectDomains,
   env,
 }: {
   html?: string;
   src?: string;
   height?: number;
   autoHeight: boolean;
+  resourceDomains?: string[];
+  connectDomains?: string[];
   env: WidgetRenderEnv;
 }) {
   const frameRef = useRef<HtmlFrameHandle>(null);
   const [loadedHtml, setLoadedHtml] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [frameError, setFrameError] = useState<string | null>(null);
+
+  const csp = useMemo(() => {
+    const res = normalizeResourceDomains(
+      resourceDomains?.map((entry) => interpolateTemplate(entry, env.ctx)),
+    );
+    const conn = normalizeConnectDomains(
+      connectDomains?.map((entry) => interpolateTemplate(entry, env.ctx)),
+    );
+    if (!res && !conn) return undefined;
+    const next: HtmlFrameCsp = {};
+    if (res) next.resourceDomains = res;
+    if (conn) next.connectDomains = conn;
+    return next;
+  }, [connectDomains, env.ctx, resourceDomains]);
 
   useEffect(() => {
     if (!src) {
@@ -1464,7 +2276,7 @@ function HtmlFrameWidget({
     env.runtime.data,
   ]);
 
-  if (typeof HtmlFrame !== "function") {
+  if (!HAS_HTML_FRAME) {
     return (
       <View
         style={{
@@ -1523,9 +2335,14 @@ function HtmlFrameWidget({
       <HtmlFrame
         ref={frameRef}
         html={renderedHtml}
+        csp={csp}
         height={height}
         autoHeight={autoHeight ? { min: 80, max: height ?? 640 } : false}
-        onLoad={postRuntimeSnapshot}
+        onLoad={() => {
+          setFrameError(null);
+          postRuntimeSnapshot();
+        }}
+        onError={(err) => setFrameError(err.message)}
         onMessage={(msg) => {
           if (!msg || typeof msg !== "object") return;
           const rec = msg as Record<string, unknown>;
@@ -1544,6 +2361,21 @@ function HtmlFrameWidget({
           }
         }}
       />
+      {frameError ? (
+        <View
+          style={{
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            borderTopWidth: 1,
+            borderTopColor: env.theme.colors.border,
+            backgroundColor: env.theme.colors.surface1,
+          }}
+        >
+          <Text style={{ color: env.theme.colors.statusWarning, fontSize: 11 }}>
+            {env.t("htmlFrameCspWarning", { message: frameError })}
+          </Text>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -1607,9 +2439,13 @@ export function PanelNodeList({
                 view={node.view}
                 maxHeight={node.maxHeight}
                 from={node.from}
+                resourceDomains={node.resourceDomains}
+                connectDomains={node.connectDomains}
                 env={env}
               />
             );
+          case "media":
+            return <MediaBlock key={key} node={node} env={env} />;
           case "html-frame":
             return (
               <HtmlFrameWidget
@@ -1618,6 +2454,8 @@ export function PanelNodeList({
                 src={node.src}
                 height={node.height}
                 autoHeight={node.autoHeight}
+                resourceDomains={node.resourceDomains}
+                connectDomains={node.connectDomains}
                 env={env}
               />
             );

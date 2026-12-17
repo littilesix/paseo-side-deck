@@ -53,6 +53,9 @@ export const createStarterPanelRpc = defineRpc({
   }),
 });
 
+export const mediaKindSchema = z.enum(["image", "video", "audio"]);
+export type MediaKind = z.infer<typeof mediaKindSchema>;
+
 export const readPanelAssetRpc = defineRpc({
   name: "panels.read-asset",
   input: z.object({
@@ -63,6 +66,25 @@ export const readPanelAssetRpc = defineRpc({
   output: z.object({
     content: z.string(),
     resolvedPath: z.string(),
+  }),
+});
+
+export const readPanelMediaRpc = defineRpc({
+  name: "panels.read-media",
+  input: z.object({
+    baseDir: z.string(),
+    workspaceDir: z.string(),
+    src: z.string(),
+  }),
+  output: z.object({
+    resolvedPath: z.string(),
+    fileName: z.string(),
+    kind: mediaKindSchema,
+    mimeType: z.string(),
+    sizeBytes: z.number(),
+    maxBytes: z.number(),
+    tooLarge: z.boolean(),
+    dataUrl: z.string().nullable(),
   }),
 });
 
@@ -175,5 +197,6 @@ export const sidedeckSettings = defineSettings({
     injectSystemPrompt: z.boolean().default(true),
     globalPanelsDir: z.string().default(""),
     defaultTimeoutSec: z.number().int().min(5).max(3600).default(120),
+    extraMediaDirs: z.string().default(""),
   }),
 });

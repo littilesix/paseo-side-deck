@@ -190,17 +190,37 @@ Multiline `|` / `|-` / `>` blocks automatically detect indentation from the firs
 :::output #report title="Report" view=markdown
 :::output #services title="Services" from=data.services view=table
 :::output #health title="Health" from=data.health view=badge
-:::output #preview title="Widget" view=html height=180
+:::output #preview title="Widget" view=html height=180 allow="https://cdn.example.com"
+:::output #img title="Latest Image" view=image height=220
+:::output #vid title="Rendered Clip" view=video height=240
+:::output #gallery title="Recent Renders" from=data.renders view=image height=150
 ```
 
-Passing `from=data.<key>` (or `from=state.<key>`) binds the output view directly to a live data source so tables, markdown, badges, and HTML update automatically on that source's `interval`.
+Passing `from=data.<key>` (or `from=state.<key>`) binds the output view directly to a live data source so tables, markdown, badges, HTML, and media views update automatically on that source's `interval`.
+
+For `view=image`, `view=video`, `view=audio`, and `view=media`:
+- Accepts HTTPS URLs, `data:` URIs, or local file paths inside the workspace, panel directory, global panels directory, or user-configured extra media directories.
+- Multi-line image output renders as a 2-column thumbnail gallery; tapping any raster image opens a full-size zoom modal.
+- Local inline preview caps: images up to 12 MB, audio up to 12 MB, video up to 16 MB (larger local files display a card with an Open button; HTTPS videos stream at any size).
+
+### Standalone Media Directives (`:::image`, `:::video`, `:::audio`, `:::media`)
+
+Single-line directives (no closing `:::`) supporting `{{...}}` interpolation in `src`, `title`, `caption`, and `poster`:
+
+```markdown
+:::image ./assets/preview.png title="Latest Render" height=220 fit=contain
+:::image src="{{data.latest_img}}" caption="Branch: {{data.branch}}"
+:::video src="https://example.com/demo.mp4" title="Shot Preview" height=240 poster="./thumb.jpg" muted loop
+:::audio src="./voice.mp3" title="Audio Sample"
+:::media src="{{state.preview_path}}" title="Auto-detected Media" height=220
+```
 
 ---
 
 ## 8. Sandboxed `html-frame` Escape Hatch
 
 ````markdown
-```html-frame height=180
+```html-frame height=180 allow="https://cdn.example.com" connect="https://api.example.com"
 <div>Active model: {{agent.model}}</div>
 ```
 
@@ -208,6 +228,9 @@ Passing `from=data.<key>` (or `from=state.<key>`) binds the output view directly
 src: ./widgets/chart.html
 ```
 ````
+
+- `allow="..."` (or `resources="..."`): space/comma-separated `https://host[:port][/path/]` origins passed to Paseo's `HtmlFrame` `csp.resourceDomains` for loading external images, videos, scripts, styles, or fonts.
+- `connect="..."`: space/comma-separated `https://...` or `wss://...` origins passed to `csp.connectDomains` for `fetch` / WebSocket requests.
 
 Local `src:` paths must reside inside the panel directory, workspace directory, or global panels directory. Bidirectional `postMessage` protocol:
 1. Page sends `{ type: "sidedeck:ready" }` on load.
