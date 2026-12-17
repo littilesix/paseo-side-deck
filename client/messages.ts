@@ -84,6 +84,7 @@ const en = {
   // Media preview
   mediaLoading: "Loading media...",
   mediaEmpty: "No media source yet",
+  mediaNoValidSource: "No media path or URL found in output — re-run the action to refresh",
   mediaLoadFailed: "Failed to load media: {{message}}",
   mediaTooLarge: "{{name}} ({{size}}) exceeds inline preview limit ({{limit}})",
   mediaHttpsRequired: "Video/audio playback in HtmlFrame requires an HTTPS URL or local file.",
@@ -190,6 +191,7 @@ const zhCN: Record<keyof typeof en, string> = {
   htmlFrameCspWarning: "被 HtmlFrame 安全策略拦截：{{message}}",
   mediaLoading: "加载媒体中...",
   mediaEmpty: "暂无媒体路径",
+  mediaNoValidSource: "输出中未发现有效的媒体路径或链接，请重新触发对应按钮刷新",
   mediaLoadFailed: "加载媒体失败：{{message}}",
   mediaTooLarge: "{{name}}（{{size}}）超过侧栏内嵌预览上限（{{limit}}）",
   mediaHttpsRequired: "HtmlFrame 音视频播放需要 HTTPS 链接或本地文件。",

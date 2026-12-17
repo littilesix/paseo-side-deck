@@ -62,6 +62,7 @@ export function detectMediaKind(
 export function looksLikeMediaSource(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return false;
+  if (trimmed.includes("<") || trimmed.includes(">")) return false;
   if (isDataMediaUrl(trimmed) || isRemoteUrl(trimmed)) return true;
   const ext = getExtensionFromSource(trimmed);
   return IMAGE_EXTS.has(ext) || VIDEO_EXTS.has(ext) || AUDIO_EXTS.has(ext);
@@ -87,8 +88,7 @@ export function extractMediaSources(rawText: string, maxItems = 12): string[] {
 
   if (rawLines.length === 0) return [];
   const mediaLike = rawLines.filter(looksLikeMediaSource);
-  const chosen = mediaLike.length > 0 ? mediaLike : rawLines.slice(-1);
-  return Array.from(new Set(chosen)).slice(0, maxItems);
+  return Array.from(new Set(mediaLike)).slice(0, maxItems);
 }
 
 export function extractHttpsOrigin(rawUrl: string): string | null {

@@ -1406,9 +1406,20 @@ function OutputBlock({
             ) : null}
           </View>
         ) : isMediaView ? (
-          mediaItems.length === 0 ? (
+          running && mediaItems.length === 0 ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 6 }}>
+              <ActivityIndicator size="small" color={theme.colors.accent} />
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("running")}
+              </Text>
+            </View>
+          ) : mediaItems.length === 0 ? (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {t("mediaEmpty")}
+              {text.trim()
+                ? text.trim().startsWith("<")
+                  ? t("mediaNoValidSource")
+                  : text.trim()
+                : t("mediaEmpty")}
             </Text>
           ) : mediaItems.length > 1 &&
             (view === "image" ||
