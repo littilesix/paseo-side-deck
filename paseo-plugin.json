@@ -1,0 +1,17 @@
+{
+  "id": "side-deck",
+  "name": "SideDeck",
+  "description": "Markdown-superset (.panel) control decks in the Explorer sidebar with live session runtime",
+  "icon": "assets/icon.png",
+  "media": ["assets/screenshot-en.png"],
+  "translations": {
+    "zh-CN": {
+      "name": "SideDeck 侧栏控制台",
+      "description": "在 Explorer 侧栏渲染支持会话运行时态的 Markdown 超集 (.panel) 交互式控制台",
+      "media": ["assets/screenshot-zh-CN.png"]
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.21.4"
+  }
+}

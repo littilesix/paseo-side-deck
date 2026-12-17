@@ -1,0 +1,1609 @@
+export type ButtonTone = "default" | "primary" | "success" | "warning" | "danger";
+
+export type ActionStep =
+  | {
+      kind: "sh";
+      command: string;
+      cwd?: string;
+      outputId?: string;
+      saveAs?: string;
+      pipeTo?: "timeline" | "insert" | "send" | "send-queue" | "toast";
+      timeoutSec?: number;
+      when?: string;
+    }
+  | {
+      kind: "send";
+      text: string;
+      behavior: "queue" | "interrupt" | "default";
+      when?: string;
+    }
+  | {
+      kind: "insert";
+      text: string;
+      replace: boolean;
+      when?: string;
+    }
+  | {
+      kind: "agent";
+      model?: string;
+      mode?: string;
+      thinking?: string;
+      metadata?: Record<string, string | number | boolean | null>;
+      newPrompt?: string;
+      interrupt?: boolean;
+      when?: string;
+    }
+  | {
+      kind: "timeline";
+      title: string;
+      body: string;
+      tone: "neutral" | "info" | "success" | "warning" | "danger";
+      entryId?: string;
+      when?: string;
+    }
+  | {
+      kind: "open";
+      target: "terminal" | "file" | "diff" | "url";
+      arg?: string;
+      when?: string;
+    }
+  | {
+      kind: "set";
+      assignments: Record<string, string>;
+      when?: string;
+    }
+  | {
+      kind: "refresh";
+      targets?: string[];
+      when?: string;
+    }
+  | {
+      kind: "toast";
+      message: string;
+      variant?: "info" | "success" | "warning" | "error";
+      when?: string;
+    };
+
+export interface ActionDef {
+  id: string;
+  confirm?: string;
+  tone?: ButtonTone;
+  steps: ActionStep[];
+}
+
+export interface ButtonDef {
+  label: string;
+  tone: ButtonTone;
+  confirm?: string;
+  actionRef?: string;
+  inlineAction?: ActionStep;
+}
+
+export type ControlType =
+  | "input"
+  | "textarea"
+  | "password"
+  | "number"
+  | "select"
+  | "list"
+  | "toggle"
+  | "range";
+
+export interface ControlOption {
+  value: string;
+  label: string;
+}
+
+export interface ControlDef {
+  key: string;
+  label: string;
+  type: ControlType;
+  placeholder?: string;
+  defaultValue?: string | number | boolean;
+  options?: ControlOption[];
+  listCommand?: string;
+  min?: number;
+  max?: number;
+  step?: number;
+  onValue?: string;
+  offValue?: string;
+  when?: string;
+  onChange?: ActionStep;
+}
+
+export interface MetricDef {
+  label: string;
+  value: string;
+  tone?: string;
+}
+
+export interface DataSourceDef {
+  key: string;
+  command: string;
+  intervalMs?: number;
+  cwd?: string;
+}
+
+export type OutputViewMode = "text" | "markdown" | "table" | "badge" | "html";
+
+export type PanelNode =
+  | { type: "markdown"; content: string }
+  | { type: "inline-rich"; line: string }
+  | { type: "button-row"; buttons: ButtonDef[] }
+  | { type: "controls"; controls: ControlDef[] }
+  | { type: "metrics"; items: MetricDef[] }
+  | {
+      type: "conditional";
+      branches: Array<{ condition: string | null; nodes: PanelNode[] }>;
+    }
+  | {
+      type: "section";
+      title: string;
+      collapsed: boolean;
+      variant: "section" | "card";
+      nodes: PanelNode[];
+    }
+  | {
+      type: "output";
+      id: string;
+      title?: string;
+      view: OutputViewMode;
+      maxHeight?: number;
+      from?: string;
+    }
+  | {
+      type: "html-frame";
+      html?: string;
+      src?: string;
+      height?: number;
+      autoHeight: boolean;
+    };
+
+export interface ParsedPanel {
+  meta: {
+    title?: string;
+    icon?: string;
+    description?: string;
+    refreshMs?: number;
+  };
+  initialState: Record<string, string | number | boolean>;
+  dataSources: Record<string, DataSourceDef>;
+  actions: Record<string, ActionDef>;
+  nodes: PanelNode[];
+  diagnostics: string[];
+}
+
+export function parseDurationMs(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === "manual" || trimmed === "none" || trimmed === "0") {
+    return undefined;
+  }
+  const match = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/.exec(trimmed);
+  if (!match) return undefined;
+  const num = Number(match[1]);
+  const unit = match[2] ?? "s";
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  if (unit === "ms") return Math.max(1000, Math.round(num));
+  if (unit === "s") return Math.max(1000, Math.round(num * 1000));
+  if (unit === "m") return Math.round(num * 60_000);
+  if (unit === "h") return Math.round(num * 3_600_000);
+  return undefined;
+}
+
+function isSingleQuotedLiteral(trimmed: string): boolean {
+  if (trimmed.length < 2) return false;
+  const quote = trimmed[0];
+  if ((quote !== '"' && quote !== "'") || trimmed[trimmed.length - 1] !== quote) {
+    return false;
+  }
+  for (let i = 1; i < trimmed.length - 1; i += 1) {
+    const ch = trimmed[i];
+    if (quote === '"' && ch === "\\" && i + 1 < trimmed.length - 1) {
+      i += 1;
+      continue;
+    }
+    if (ch === quote) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isYamlBlockScalar(val: string): boolean {
+  return val === "|" || val === "|-" || val === "|+" || val === ">" || val === ">-" || val === ">+";
+}
+
+function stripQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (isSingleQuotedLiteral(trimmed)) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function parseScalar(raw: string): string | number | boolean {
+  const trimmed = raw.trim();
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (isSingleQuotedLiteral(trimmed)) {
+    return trimmed.slice(1, -1);
+  }
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n)) return n;
+  }
+  return trimmed;
+}
+
+function parseInlineObject(raw: string): Record<string, string> {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return {};
+  const inner = trimmed.slice(1, -1).trim();
+  if (!inner) return {};
+
+  const result: Record<string, string> = {};
+  let current = "";
+  let quote: string | null = null;
+  const parts: string[] = [];
+
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < inner.length) {
+        current += ch + inner[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      current += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+    } else if (ch === ",") {
+      parts.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) parts.push(current);
+
+  for (const part of parts) {
+    const colonIdx = part.indexOf(":");
+    if (colonIdx === -1) continue;
+    const key = stripQuotes(part.slice(0, colonIdx));
+    const val = stripQuotes(part.slice(colonIdx + 1));
+    if (key) result[key] = val;
+  }
+  return result;
+}
+
+function parseFrontmatter(
+  lines: string[],
+  meta: ParsedPanel["meta"],
+  initialState: ParsedPanel["initialState"],
+  dataSources: ParsedPanel["dataSources"],
+) {
+  let section: "" | "state" | "data" = "";
+  let currentDataKey = "";
+  let dataMultilineKey: string | null = null;
+  let dataMultilineMinIndent = 0;
+  let dataMultilineContentIndent: number | null = null;
+  let dataMultilineLines: string[] = [];
+
+  const flushDataMultiline = () => {
+    if (dataMultilineKey && dataSources[dataMultilineKey]) {
+      dataSources[dataMultilineKey].command = dataMultilineLines.join("\n").trimEnd();
+    }
+    dataMultilineKey = null;
+    dataMultilineContentIndent = null;
+    dataMultilineLines = [];
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    if (dataMultilineKey) {
+      if (!trimmed) {
+        dataMultilineLines.push("");
+        continue;
+      }
+      if (dataMultilineContentIndent === null) {
+        if (indent >= dataMultilineMinIndent) {
+          dataMultilineContentIndent = indent;
+          dataMultilineLines.push(rawLine.slice(dataMultilineContentIndent));
+          continue;
+        }
+        flushDataMultiline();
+      } else if (indent >= dataMultilineContentIndent) {
+        dataMultilineLines.push(rawLine.slice(dataMultilineContentIndent));
+        continue;
+      } else {
+        flushDataMultiline();
+      }
+    }
+
+    if (!trimmed || trimmed.startsWith("#")) continue;
+
+    if (indent === 0) {
+      section = "";
+      currentDataKey = "";
+      const colonIdx = trimmed.indexOf(":");
+      if (colonIdx === -1) continue;
+      const key = trimmed.slice(0, colonIdx).trim();
+      const val = trimmed.slice(colonIdx + 1).trim();
+
+      if (key === "state" && !val) {
+        section = "state";
+      } else if (key === "data" && !val) {
+        section = "data";
+      } else if (key === "title") {
+        meta.title = stripQuotes(val);
+      } else if (key === "icon") {
+        meta.icon = stripQuotes(val);
+      } else if (key === "description") {
+        meta.description = stripQuotes(val);
+      } else if (key === "refresh" || key === "interval") {
+        meta.refreshMs = parseDurationMs(stripQuotes(val));
+      }
+      continue;
+    }
+
+    if (section === "state" && indent >= 2) {
+      const colonIdx = trimmed.indexOf(":");
+      if (colonIdx === -1) continue;
+      const key = stripQuotes(trimmed.slice(0, colonIdx));
+      const val = trimmed.slice(colonIdx + 1).trim();
+      if (key) initialState[key] = parseScalar(val);
+      continue;
+    }
+
+    if (section === "data") {
+      if (indent === 2 || (indent >= 2 && !currentDataKey)) {
+        const colonIdx = trimmed.indexOf(":");
+        if (colonIdx === -1) continue;
+        const key = stripQuotes(trimmed.slice(0, colonIdx));
+        const val = trimmed.slice(colonIdx + 1).trim();
+        currentDataKey = key;
+        if (!val) {
+          dataSources[key] = { key, command: "", intervalMs: meta.refreshMs };
+        } else if (isYamlBlockScalar(val)) {
+          dataSources[key] = { key, command: "", intervalMs: meta.refreshMs };
+          dataMultilineKey = key;
+          dataMultilineMinIndent = indent + 1;
+          dataMultilineContentIndent = null;
+          dataMultilineLines = [];
+        } else if (val.startsWith("{") && val.endsWith("}")) {
+          const obj = parseInlineObject(val);
+          const hasExplicitInterval =
+            Object.prototype.hasOwnProperty.call(obj, "interval") ||
+            Object.prototype.hasOwnProperty.call(obj, "refresh");
+          dataSources[key] = {
+            key,
+            command: obj.sh ?? obj.cmd ?? obj.command ?? "",
+            intervalMs: hasExplicitInterval
+              ? parseDurationMs(obj.interval ?? obj.refresh)
+              : meta.refreshMs,
+            cwd: obj.cwd,
+          };
+          currentDataKey = "";
+        } else {
+          dataSources[key] = {
+            key,
+            command: stripQuotes(val),
+            intervalMs: meta.refreshMs,
+          };
+          currentDataKey = "";
+        }
+      } else if (indent >= 4 && currentDataKey && dataSources[currentDataKey]) {
+        const colonIdx = trimmed.indexOf(":");
+        if (colonIdx === -1) continue;
+        const subKey = trimmed.slice(0, colonIdx).trim();
+        const rawSubVal = trimmed.slice(colonIdx + 1).trim();
+        if (
+          (subKey === "sh" || subKey === "cmd" || subKey === "command") &&
+          isYamlBlockScalar(rawSubVal)
+        ) {
+          dataMultilineKey = currentDataKey;
+          dataMultilineMinIndent = indent + 1;
+          dataMultilineContentIndent = null;
+          dataMultilineLines = [];
+          continue;
+        }
+        const subVal = stripQuotes(rawSubVal);
+        if (subKey === "sh" || subKey === "cmd" || subKey === "command") {
+          dataSources[currentDataKey].command = subVal;
+        } else if (subKey === "interval" || subKey === "refresh") {
+          dataSources[currentDataKey].intervalMs = parseDurationMs(subVal);
+        } else if (subKey === "cwd") {
+          dataSources[currentDataKey].cwd = subVal;
+        }
+      }
+    }
+  }
+
+  flushDataMultiline();
+}
+
+export function parseInlineActionSpec(raw: string): ActionStep | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // send(queue): ... | send(interrupt): ... | send: ...
+  const sendMatch = /^send(?:\((queue|interrupt|default)\))?\s*:\s*([\s\S]*)$/i.exec(trimmed);
+  if (sendMatch) {
+    const behavior = (sendMatch[1]?.toLowerCase() as "queue" | "interrupt" | "default") ?? "queue";
+    return {
+      kind: "send",
+      behavior,
+      text: sendMatch[2].trim(),
+    };
+  }
+
+  // insert: ... | draft: ...
+  const insertMatch = /^(insert|draft)\s*:\s*([\s\S]*)$/i.exec(trimmed);
+  if (insertMatch) {
+    return {
+      kind: "insert",
+      replace: insertMatch[1].toLowerCase() === "draft",
+      text: insertMatch[2].trim(),
+    };
+  }
+
+  // sh: command [-> #out | state.x | timeline | insert | send | toast]
+  const shMatch = /^(?:sh|run|cmd)\s*:\s*([\s\S]*)$/i.exec(trimmed);
+  if (shMatch) {
+    let body = shMatch[1].trim();
+    let outputId: string | undefined;
+    let saveAs: string | undefined;
+    let pipeTo: "timeline" | "insert" | "send" | "send-queue" | "toast" | undefined;
+
+    const arrowIdx = body.lastIndexOf("->");
+    if (arrowIdx !== -1) {
+      const target = body.slice(arrowIdx + 2).trim();
+      if (target.startsWith("#")) {
+        outputId = target.slice(1).trim();
+        body = body.slice(0, arrowIdx).trim();
+      } else if (target.startsWith("state.")) {
+        saveAs = target.slice("state.".length).trim();
+        body = body.slice(0, arrowIdx).trim();
+      } else if (target === "timeline") {
+        pipeTo = "timeline";
+        body = body.slice(0, arrowIdx).trim();
+      } else if (target === "insert" || target === "draft") {
+        pipeTo = "insert";
+        body = body.slice(0, arrowIdx).trim();
+      } else if (target === "send" || target === "send(queue)") {
+        pipeTo = target === "send(queue)" ? "send-queue" : "send";
+        body = body.slice(0, arrowIdx).trim();
+      } else if (target === "toast") {
+        pipeTo = "toast";
+        body = body.slice(0, arrowIdx).trim();
+      }
+    }
+
+    return {
+      kind: "sh",
+      command: body,
+      outputId,
+      saveAs,
+      pipeTo,
+    };
+  }
+
+  // agent: thinking=high, mode=plan | agent: new <prompt> | agent: interrupt
+  const agentMatch = /^agent\s*:\s*([\s\S]*)$/i.exec(trimmed);
+  if (agentMatch) {
+    const body = agentMatch[1].trim();
+    if (/^interrupt$/i.test(body)) {
+      return { kind: "agent", interrupt: true };
+    }
+    const newMatch = /^new\s+([\s\S]+)$/i.exec(body);
+    if (newMatch) {
+      return { kind: "agent", newPrompt: newMatch[1].trim() };
+    }
+    const step: Extract<ActionStep, { kind: "agent" }> = { kind: "agent" };
+    const metadata: Record<string, string | number | boolean | null> = {};
+    for (const part of splitTopLevel(body, ",")) {
+      const eqIdx = part.indexOf("=");
+      if (eqIdx === -1) continue;
+      const k = part.slice(0, eqIdx).trim();
+      const v = stripQuotes(part.slice(eqIdx + 1));
+      if (k === "model") step.model = v;
+      else if (k === "mode") step.mode = v;
+      else if (k === "thinking") step.thinking = v;
+      else if (k.startsWith("meta.") || k.startsWith("metadata.")) {
+        const metaKey = k.replace(/^(?:meta|metadata)\./, "");
+        metadata[metaKey] = v === "null" ? null : parseScalar(v);
+      }
+    }
+    if (Object.keys(metadata).length > 0) step.metadata = metadata;
+    return step;
+  }
+
+  // timeline: body [| tone] [| title]
+  const timelineMatch = /^timeline\s*:\s*([\s\S]*)$/i.exec(trimmed);
+  if (timelineMatch) {
+    const parts = splitTopLevel(timelineMatch[1].trim(), "|").map((p) => p.trim());
+    let body = parts[0] ?? "";
+    let tone: "neutral" | "info" | "success" | "warning" | "danger" = "info";
+    let title = "SideDeck";
+    if (parts[1] && isValidTimelineTone(parts[1])) {
+      tone = parts[1];
+      if (parts[2]) title = parts[2];
+    } else if (parts[1]) {
+      title = parts[0] ?? "SideDeck";
+      body = parts[1];
+      if (parts[2] && isValidTimelineTone(parts[2])) tone = parts[2];
+    }
+    return { kind: "timeline", title, body, tone };
+  }
+
+  // open: terminal [cmd] | file <path> | diff | url <href>
+  const openMatch = /^open\s*:\s*([\s\S]*)$/i.exec(trimmed);
+  if (openMatch) {
+    const body = openMatch[1].trim();
+    const spaceIdx = body.search(/\s/);
+    const sub = (spaceIdx === -1 ? body : body.slice(0, spaceIdx)).toLowerCase();
+    const arg = spaceIdx === -1 ? undefined : body.slice(spaceIdx + 1).trim();
+    if (sub === "terminal" || sub === "file" || sub === "diff" || sub === "url") {
+      return { kind: "open", target: sub, arg };
+    }
+    if (body.startsWith("http://") || body.startsWith("https://")) {
+      return { kind: "open", target: "url", arg: body };
+    }
+    return { kind: "open", target: "file", arg: body };
+  }
+
+  // set: a=1, b=foo
+  const setMatch = /^set\s*:\s*([\s\S]*)$/i.exec(trimmed);
+  if (setMatch) {
+    const assignments: Record<string, string> = {};
+    for (const part of splitTopLevel(setMatch[1].trim(), ",")) {
+      const eqIdx = part.indexOf("=");
+      if (eqIdx === -1) continue;
+      const key = stripQuotes(part.slice(0, eqIdx));
+      const val = stripQuotes(part.slice(eqIdx + 1));
+      if (key) assignments[key] = val;
+    }
+    return { kind: "set", assignments };
+  }
+
+  // refresh: [key1, key2]
+  const refreshMatch = /^refresh\s*:\s*([\s\S]*)$/i.exec(trimmed);
+  if (refreshMatch) {
+    const rawTargets = refreshMatch[1]
+      .split(",")
+      .map((s) => stripQuotes(s))
+      .filter(Boolean);
+    return { kind: "refresh", targets: rawTargets.length > 0 ? rawTargets : undefined };
+  }
+
+  // toast: message [| variant]
+  const toastMatch = /^toast\s*:\s*([\s\S]*)$/i.exec(trimmed);
+  if (toastMatch) {
+    const parts = splitTopLevel(toastMatch[1].trim(), "|").map((p) => p.trim());
+    const variant = parts[1];
+    return {
+      kind: "toast",
+      message: parts[0] ?? "",
+      variant:
+        variant === "success" || variant === "warning" || variant === "error" || variant === "info"
+          ? variant
+          : "info",
+    };
+  }
+
+  return null;
+}
+
+function isValidTimelineTone(
+  val: string,
+): val is "neutral" | "info" | "success" | "warning" | "danger" {
+  return (
+    val === "neutral" ||
+    val === "info" ||
+    val === "success" ||
+    val === "warning" ||
+    val === "danger"
+  );
+}
+
+function splitTopLevel(input: string, sep: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let quote: string | null = null;
+  let depth = 0;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < input.length) {
+        current += ch + input[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      current += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+    } else if (ch === "(" || ch === "[" || ch === "{") {
+      depth += 1;
+      current += ch;
+    } else if (ch === ")" || ch === "]" || ch === "}") {
+      depth = Math.max(0, depth - 1);
+      current += ch;
+    } else if (depth === 0 && ch === sep) {
+      parts.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  parts.push(current);
+  return parts;
+}
+
+function parseButtonModifiers(rawMod: string): { tone: ButtonTone; confirm?: string } {
+  let tone: ButtonTone = "default";
+  let confirm: string | undefined;
+  for (const rawPart of splitTopLevel(rawMod, ",")) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const eqIdx = part.indexOf("=");
+    if (eqIdx !== -1) {
+      const k = part.slice(0, eqIdx).trim().toLowerCase();
+      const v = stripQuotes(part.slice(eqIdx + 1));
+      if (k === "tone" && isButtonTone(v)) tone = v;
+      else if (k === "confirm") confirm = v || "确认执行此操作？";
+    } else {
+      const lower = part.toLowerCase();
+      if (isButtonTone(lower)) tone = lower;
+      else if (lower === "confirm") confirm = "确认执行此操作？";
+    }
+  }
+  return { tone, confirm };
+}
+
+function isButtonTone(v: string): v is ButtonTone {
+  return (
+    v === "default" ||
+    v === "primary" ||
+    v === "success" ||
+    v === "warning" ||
+    v === "danger"
+  );
+}
+
+/**
+ * Try to parse a line made exclusively of one or more action buttons:
+ *   [Label](sh: ...) [Label2][ref]{primary, confirm}
+ * Returns null if the line contains regular markdown text outside buttons.
+ */
+function tryParseButtonRow(line: string): ButtonDef[] | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("[")) return null;
+
+  const buttons: ButtonDef[] = [];
+  let i = 0;
+  const len = trimmed.length;
+
+  while (i < len) {
+    while (i < len && (trimmed[i] === " " || trimmed[i] === "\t" || trimmed[i] === "|")) {
+      i += 1;
+    }
+    if (i >= len) break;
+    if (trimmed[i] !== "[") return null;
+
+    // Parse [label]
+    const closeBracket = findMatching(trimmed, i, "[", "]");
+    if (closeBracket === -1) return null;
+    const label = trimmed.slice(i + 1, closeBracket).trim();
+    i = closeBracket + 1;
+
+    if (i >= len) return null;
+
+    let actionRef: string | undefined;
+    let inlineAction: ActionStep | undefined;
+
+    if (trimmed[i] === "(") {
+      const closeParen = findMatching(trimmed, i, "(", ")");
+      if (closeParen === -1) return null;
+      const target = trimmed.slice(i + 1, closeParen).trim();
+      i = closeParen + 1;
+      const parsed = parseInlineActionSpec(target);
+      if (!parsed) return null; // Regular markdown link like [docs](https://...), leave to Markdown!
+      inlineAction = parsed;
+    } else if (trimmed[i] === "[") {
+      const closeRef = findMatching(trimmed, i, "[", "]");
+      if (closeRef === -1) return null;
+      actionRef = trimmed.slice(i + 1, closeRef).trim();
+      if (!actionRef) return null;
+      i = closeRef + 1;
+    } else {
+      return null;
+    }
+
+    // Optional {modifiers}
+    let tone: ButtonTone = "default";
+    let confirm: string | undefined;
+    if (i < len && trimmed[i] === "{") {
+      const closeBrace = findMatching(trimmed, i, "{", "}");
+      if (closeBrace !== -1) {
+        const mod = parseButtonModifiers(trimmed.slice(i + 1, closeBrace));
+        tone = mod.tone;
+        confirm = mod.confirm;
+        i = closeBrace + 1;
+      }
+    }
+
+    buttons.push({ label, tone, confirm, actionRef, inlineAction });
+  }
+
+  return buttons.length > 0 ? buttons : null;
+}
+
+function findMatching(str: string, startIdx: number, open: string, close: string): number {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = startIdx; i < str.length; i += 1) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < str.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === open) depth += 1;
+    else if (ch === close) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function parseControlLine(rawLine: string, diagnostics: string[]): ControlDef | null {
+  let line = rawLine.trim();
+  if (!line || line.startsWith("#")) return null;
+  if (line.startsWith("- ") || line.startsWith("* ")) {
+    line = line.slice(2).trim();
+  }
+
+  // Extract optional onChange trailing `-> action`
+  let onChange: ActionStep | undefined;
+  const arrowIdx = findTopLevelToken(line, "->");
+  if (arrowIdx !== -1) {
+    const actionStr = line.slice(arrowIdx + 2).trim();
+    const parsedAction = parseInlineActionSpec(actionStr);
+    if (parsedAction) {
+      onChange = parsedAction;
+      line = line.slice(0, arrowIdx).trim();
+    }
+  }
+
+  // Extract optional `when(...)` or `show(...)`
+  let when: string | undefined;
+  const whenMatch = /\b(?:when|show)\s*\(/.exec(line);
+  if (whenMatch) {
+    const openIdx = line.indexOf("(", whenMatch.index);
+    const closeIdx = findMatching(line, openIdx, "(", ")");
+    if (closeIdx !== -1) {
+      when = line.slice(openIdx + 1, closeIdx).trim();
+      line = (line.slice(0, whenMatch.index) + line.slice(closeIdx + 1)).trim();
+    }
+  }
+
+  // Parse `key ["Label"]: spec [= default]`
+  const colonIdx = line.indexOf(":");
+  if (colonIdx === -1) {
+    diagnostics.push(`Invalid control line (missing ':'): ${rawLine}`);
+    return null;
+  }
+
+  const left = line.slice(0, colonIdx).trim();
+  const right = line.slice(colonIdx + 1).trim();
+
+  let key = left;
+  let label = left;
+  const labelMatch = /^([^\s"']+)\s+["']([^"']+)["']$/.exec(left);
+  if (labelMatch) {
+    key = labelMatch[1];
+    label = labelMatch[2];
+  }
+
+  // Parse `type[(args)] [= default]`
+  const typeMatch = /^([a-zA-Z_]+)\s*(?:\(([\s\S]*)\))?/.exec(right);
+  if (!typeMatch) {
+    diagnostics.push(`Invalid control spec for "${key}": ${right}`);
+    return null;
+  }
+
+  const rawType = typeMatch[1].toLowerCase();
+  let argsStr = "";
+  let rest = "";
+
+  const openParenIdx = right.indexOf("(");
+  if (openParenIdx !== -1 && openParenIdx <= typeMatch[1].length + 2) {
+    const closeParenIdx = findMatching(right, openParenIdx, "(", ")");
+    if (closeParenIdx !== -1) {
+      argsStr = right.slice(openParenIdx + 1, closeParenIdx).trim();
+      rest = right.slice(closeParenIdx + 1).trim();
+    } else {
+      argsStr = right.slice(openParenIdx + 1).trim();
+      rest = "";
+    }
+  } else {
+    rest = right.slice(typeMatch[1].length).trim();
+  }
+
+  let defaultRaw: string | undefined;
+  if (rest.startsWith("=")) {
+    defaultRaw = rest.slice(1).trim();
+  }
+
+  const control: ControlDef = {
+    key,
+    label,
+    type: normalizeControlType(rawType),
+    when,
+    onChange,
+  };
+
+  if (control.type === "input" || control.type === "textarea" || control.type === "password") {
+    if (argsStr) control.placeholder = stripQuotes(argsStr);
+    if (defaultRaw !== undefined) control.defaultValue = stripQuotes(defaultRaw);
+  } else if (control.type === "number") {
+    const rangeMatch = /^(-?\d+(?:\.\d+)?)\s*\.\.\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*step\s*=\s*(\d+(?:\.\d+)?))?$/.exec(
+      argsStr,
+    );
+    if (rangeMatch) {
+      control.min = Number(rangeMatch[1]);
+      control.max = Number(rangeMatch[2]);
+      if (rangeMatch[3]) control.step = Number(rangeMatch[3]);
+    } else if (argsStr) {
+      control.placeholder = stripQuotes(argsStr);
+    }
+    if (defaultRaw !== undefined) {
+      const n = Number(stripQuotes(defaultRaw));
+      control.defaultValue = Number.isFinite(n) ? n : 0;
+    }
+  } else if (control.type === "range") {
+    const rangeMatch = /^(-?\d+(?:\.\d+)?)\s*\.\.\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*step\s*=\s*(\d+(?:\.\d+)?))?$/.exec(
+      argsStr,
+    );
+    if (rangeMatch) {
+      control.min = Number(rangeMatch[1]);
+      control.max = Number(rangeMatch[2]);
+      control.step = rangeMatch[3] ? Number(rangeMatch[3]) : 1;
+    } else {
+      const parts = argsStr.split("|").map((p) => Number(p.trim()));
+      control.min = Number.isFinite(parts[0]) ? parts[0] : 0;
+      control.max = Number.isFinite(parts[1]) ? parts[1] : 100;
+      control.step = Number.isFinite(parts[2]) ? parts[2] : 1;
+    }
+    if (defaultRaw !== undefined) {
+      const n = Number(stripQuotes(defaultRaw));
+      control.defaultValue = Number.isFinite(n) ? n : control.min;
+    } else {
+      control.defaultValue = control.min ?? 0;
+    }
+  } else if (control.type === "select") {
+    const opts = splitTopLevel(argsStr, "|")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((item): ControlOption => {
+        const eqIdx = item.indexOf("=");
+        if (eqIdx !== -1) {
+          return {
+            value: stripQuotes(item.slice(0, eqIdx)),
+            label: stripQuotes(item.slice(eqIdx + 1)),
+          };
+        }
+        const cleaned = stripQuotes(item);
+        return { value: cleaned, label: cleaned };
+      });
+    control.options = opts;
+    if (defaultRaw !== undefined) {
+      control.defaultValue = stripQuotes(defaultRaw);
+    } else if (opts.length > 0) {
+      control.defaultValue = opts[0].value;
+    }
+  } else if (control.type === "list") {
+    control.listCommand = argsStr;
+    if (defaultRaw !== undefined) control.defaultValue = stripQuotes(defaultRaw);
+  } else if (control.type === "toggle") {
+    if (argsStr.includes("|")) {
+      const [onVal, offVal] = argsStr.split("|").map((s) => stripQuotes(s));
+      control.onValue = onVal;
+      control.offValue = offVal ?? "";
+    } else if (argsStr) {
+      control.label = stripQuotes(argsStr);
+    }
+    const isOnDefault =
+      defaultRaw !== undefined
+        ? ["true", "1", "on", "yes"].includes(stripQuotes(defaultRaw).toLowerCase())
+        : false;
+    if (control.onValue !== undefined) {
+      control.defaultValue = isOnDefault ? control.onValue : (control.offValue ?? "");
+    } else {
+      control.defaultValue = isOnDefault;
+    }
+  }
+
+  return control;
+}
+
+function normalizeControlType(raw: string): ControlType {
+  if (raw === "text" || raw === "input") return "input";
+  if (raw === "area" || raw === "textarea") return "textarea";
+  if (raw === "pwd" || raw === "password" || raw === "secret") return "password";
+  if (raw === "num" || raw === "number") return "number";
+  if (raw === "select") return "select";
+  if (raw === "list") return "list";
+  if (raw === "bool" || raw === "toggle" || raw === "switch") return "toggle";
+  if (raw === "range" || raw === "slider") return "range";
+  return "input";
+}
+
+function findTopLevelToken(input: string, needle: string): number {
+  let quote: string | null = null;
+  let depth = 0;
+  for (let i = 0; i <= input.length - needle.length; i += 1) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < input.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+    else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && input.slice(i, i + needle.length) === needle) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function parseMetricLine(rawLine: string): MetricDef | null {
+  let line = rawLine.trim();
+  if (!line || line.startsWith("#")) return null;
+  if (line.startsWith("- ") || line.startsWith("* ")) {
+    line = line.slice(2).trim();
+  }
+  const colonIdx = line.indexOf(":");
+  if (colonIdx === -1) return null;
+  const label = stripQuotes(line.slice(0, colonIdx));
+  const rest = line.slice(colonIdx + 1).trim();
+  return { label, value: rest };
+}
+
+function parseOutputHeader(rest: string): {
+  id: string;
+  title?: string;
+  view: OutputViewMode;
+  maxHeight?: number;
+  from?: string;
+} {
+  let id = "default";
+  let title: string | undefined;
+  let view: OutputViewMode = "text";
+  let maxHeight: number | undefined;
+  let from: string | undefined;
+
+  const idMatch = /#([a-zA-Z0-9_-]+)/.exec(rest);
+  if (idMatch) id = idMatch[1];
+
+  const viewMatch = /\bview=(text|markdown|table|badge|html)\b/i.exec(rest);
+  if (viewMatch) view = viewMatch[1].toLowerCase() as OutputViewMode;
+
+  const heightMatch = /\bheight=(\d+)\b/i.exec(rest);
+  if (heightMatch) maxHeight = Number(heightMatch[1]);
+
+  const fromMatch = /\b(?:from|source)=(?:"([^"]+)"|'([^']+)'|(\S+))/i.exec(rest);
+  if (fromMatch) from = (fromMatch[1] ?? fromMatch[2] ?? fromMatch[3])?.trim();
+
+  const titleMatch = /\btitle=(?:"([^"]+)"|'([^']+)'|(\S+))/i.exec(rest);
+  if (titleMatch) title = titleMatch[1] ?? titleMatch[2] ?? titleMatch[3];
+
+  return { id, title, view, maxHeight, from };
+}
+
+function parseActionsBlock(
+  lines: string[],
+  actions: Record<string, ActionDef>,
+  diagnostics: string[],
+) {
+  const STEP_SIBLING_KEY_RE =
+    /^(?:output|save|cwd|timeout|when|title|tone|id|behavior)\s*:/;
+  let currentAction: ActionDef | null = null;
+  let currentStepObj: Record<string, string> | null = null;
+  let multilineKey: string | null = null;
+  let multilineMinIndent = 0;
+  let multilineSiblingIndent: number | null = null;
+  let multilineContentIndent: number | null = null;
+  let multilineLines: string[] = [];
+
+  const flushMultiline = () => {
+    if (multilineKey && currentStepObj) {
+      currentStepObj[multilineKey] = multilineLines.join("\n").trimEnd();
+    }
+    multilineKey = null;
+    multilineSiblingIndent = null;
+    multilineContentIndent = null;
+    multilineLines = [];
+  };
+
+  const flushStep = () => {
+    flushMultiline();
+    if (!currentStepObj || !currentAction) {
+      currentStepObj = null;
+      return;
+    }
+    const step = buildStepFromRecord(currentStepObj, diagnostics);
+    if (step) currentAction.steps.push(step);
+    currentStepObj = null;
+  };
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const rawLine = lines[idx];
+    const trimmed = rawLine.trim();
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    if (multilineKey) {
+      if (!trimmed) {
+        multilineLines.push("");
+        continue;
+      }
+      if (
+        multilineSiblingIndent !== null &&
+        indent === multilineSiblingIndent &&
+        STEP_SIBLING_KEY_RE.test(trimmed)
+      ) {
+        flushMultiline();
+      } else if (multilineContentIndent === null) {
+        if (indent >= multilineMinIndent) {
+          multilineContentIndent = indent;
+          multilineLines.push(rawLine.slice(multilineContentIndent));
+          continue;
+        }
+        flushMultiline();
+      } else if (indent >= multilineContentIndent) {
+        multilineLines.push(rawLine.slice(multilineContentIndent));
+        continue;
+      } else {
+        flushMultiline();
+      }
+    }
+
+    if (!trimmed || trimmed.startsWith("#")) continue;
+
+    // Top-level action name: `review:`
+    if (indent === 0) {
+      flushStep();
+      const colonIdx = trimmed.indexOf(":");
+      if (colonIdx === -1) continue;
+      const id = stripQuotes(trimmed.slice(0, colonIdx));
+      currentAction = { id, steps: [] };
+      actions[id] = currentAction;
+      continue;
+    }
+
+    if (!currentAction) continue;
+
+    // Action-level metadata: `confirm:`, `tone:`, `steps:`
+    if (indent === 2 && !trimmed.startsWith("- ")) {
+      flushStep();
+      const colonIdx = trimmed.indexOf(":");
+      if (colonIdx === -1) continue;
+      const key = trimmed.slice(0, colonIdx).trim();
+      const val = trimmed.slice(colonIdx + 1).trim();
+      if (key === "confirm") currentAction.confirm = stripQuotes(val);
+      else if (key === "tone" && isButtonTone(val)) currentAction.tone = val;
+      continue;
+    }
+
+    // Step start: `- sh: ...` or `- when: ...`
+    if (trimmed.startsWith("- ")) {
+      flushStep();
+      const afterDash = trimmed.slice(2).trim();
+      currentStepObj = {};
+      const colonIdx = afterDash.indexOf(":");
+      if (colonIdx !== -1) {
+        const key = afterDash.slice(0, colonIdx).trim();
+        const val = afterDash.slice(colonIdx + 1).trim();
+        if (isYamlBlockScalar(val)) {
+          multilineKey = key;
+          multilineMinIndent = indent + 1;
+          multilineSiblingIndent = indent + 2;
+          multilineContentIndent = null;
+          multilineLines = [];
+        } else {
+          currentStepObj[key] = stripQuotes(val);
+        }
+      }
+      continue;
+    }
+
+    // Step continuation property (indented under `- ...`)
+    if (currentStepObj) {
+      const colonIdx = trimmed.indexOf(":");
+      if (colonIdx === -1) continue;
+      const key = trimmed.slice(0, colonIdx).trim();
+      const val = trimmed.slice(colonIdx + 1).trim();
+      if (isYamlBlockScalar(val)) {
+        multilineKey = key;
+        multilineMinIndent = indent + 1;
+        multilineSiblingIndent = indent;
+        multilineContentIndent = null;
+        multilineLines = [];
+      } else {
+        currentStepObj[key] = stripQuotes(val);
+      }
+    }
+  }
+
+  flushStep();
+}
+
+function buildStepFromRecord(
+  rec: Record<string, string>,
+  diagnostics: string[],
+): ActionStep | null {
+  const when = rec.when;
+
+  if ("sh" in rec || "cmd" in rec || "run" in rec) {
+    const rawCmd = rec.sh ?? rec.cmd ?? rec.run ?? "";
+    const parsed = parseInlineActionSpec(`sh: ${rawCmd}`);
+    if (parsed && parsed.kind === "sh") {
+      if (rec.cwd) parsed.cwd = rec.cwd;
+      if (rec.output) parsed.outputId = rec.output.replace(/^#/, "");
+      if (rec.save) parsed.saveAs = rec.save.replace(/^state\./, "");
+      if (rec.timeout) {
+        const sec = Number(rec.timeout);
+        if (Number.isFinite(sec) && sec > 0) parsed.timeoutSec = sec;
+      }
+      if (when) parsed.when = when;
+      return parsed;
+    }
+  }
+
+  if ("send" in rec || "send(queue)" in rec || "send(interrupt)" in rec) {
+    const behavior =
+      "send(interrupt)" in rec
+        ? "interrupt"
+        : "send(queue)" in rec
+          ? "queue"
+          : (rec.behavior as "queue" | "interrupt" | "default") ?? "queue";
+    const text = rec["send(interrupt)"] ?? rec["send(queue)"] ?? rec.send ?? "";
+    return { kind: "send", text, behavior, when };
+  }
+
+  if ("insert" in rec || "draft" in rec) {
+    const replace = "draft" in rec;
+    return {
+      kind: "insert",
+      replace,
+      text: (replace ? rec.draft : rec.insert) ?? "",
+      when,
+    };
+  }
+
+  if ("agent" in rec) {
+    const parsed = parseInlineActionSpec(`agent: ${rec.agent}`);
+    if (parsed) {
+      if (when) parsed.when = when;
+      return parsed;
+    }
+  }
+
+  if ("thinking" in rec || "mode" in rec || "model" in rec || "newAgent" in rec) {
+    return {
+      kind: "agent",
+      model: rec.model,
+      mode: rec.mode,
+      thinking: rec.thinking,
+      newPrompt: rec.newAgent,
+      when,
+    };
+  }
+
+  if ("timeline" in rec) {
+    const parsed = parseInlineActionSpec(`timeline: ${rec.timeline}`);
+    if (parsed && parsed.kind === "timeline") {
+      if (rec.title) parsed.title = rec.title;
+      if (rec.tone && isValidTimelineTone(rec.tone)) parsed.tone = rec.tone;
+      if (rec.id) parsed.entryId = rec.id;
+      if (when) parsed.when = when;
+      return parsed;
+    }
+  }
+
+  if ("open" in rec) {
+    const parsed = parseInlineActionSpec(`open: ${rec.open}`);
+    if (parsed) {
+      if (when) parsed.when = when;
+      return parsed;
+    }
+  }
+
+  if ("set" in rec) {
+    const parsed = parseInlineActionSpec(`set: ${rec.set}`);
+    if (parsed) {
+      if (when) parsed.when = when;
+      return parsed;
+    }
+  }
+
+  if ("refresh" in rec) {
+    const rawTargets = (rec.refresh ?? "")
+      .split(",")
+      .map((s) => stripQuotes(s))
+      .filter(Boolean);
+    return { kind: "refresh", targets: rawTargets.length > 0 ? rawTargets : undefined, when };
+  }
+
+  if ("toast" in rec) {
+    const parsed = parseInlineActionSpec(`toast: ${rec.toast}`);
+    if (parsed) {
+      if (when) parsed.when = when;
+      return parsed;
+    }
+  }
+
+  diagnostics.push(`Unrecognized action step keys: ${Object.keys(rec).join(", ")}`);
+  return null;
+}
+
+function hasInlineWidget(line: string): boolean {
+  return /\{\{\s*(?:badge|progress|kv)\s*:/.test(line);
+}
+
+export function parsePanelDocument(source: string): ParsedPanel {
+  const normalized = source.replace(/\r\n/g, "\n");
+  const allLines = normalized.split("\n");
+
+  const meta: ParsedPanel["meta"] = {};
+  const initialState: ParsedPanel["initialState"] = {};
+  const dataSources: ParsedPanel["dataSources"] = {};
+  const actions: ParsedPanel["actions"] = {};
+  const diagnostics: string[] = [];
+
+  let startIdx = 0;
+  if (allLines[0]?.trim() === "---") {
+    let endFrontmatter = -1;
+    for (let i = 1; i < allLines.length; i += 1) {
+      if (allLines[i].trim() === "---") {
+        endFrontmatter = i;
+        break;
+      }
+    }
+    if (endFrontmatter !== -1) {
+      parseFrontmatter(
+        allLines.slice(1, endFrontmatter),
+        meta,
+        initialState,
+        dataSources,
+      );
+      startIdx = endFrontmatter + 1;
+    }
+  }
+
+  const bodyLines = allLines.slice(startIdx);
+  const { nodes } = parseBlockLines(bodyLines, 0, actions, initialState, diagnostics);
+
+  validateActionRefs(nodes, actions, diagnostics);
+
+  return {
+    meta,
+    initialState,
+    dataSources,
+    actions,
+    nodes,
+    diagnostics,
+  };
+}
+
+function validateActionRefs(
+  nodes: PanelNode[],
+  actions: Record<string, ActionDef>,
+  diagnostics: string[],
+) {
+  for (const node of nodes) {
+    if (node.type === "button-row") {
+      for (const btn of node.buttons) {
+        if (btn.actionRef && !Object.prototype.hasOwnProperty.call(actions, btn.actionRef)) {
+          diagnostics.push(`Undefined action reference [${btn.actionRef}] on button "${btn.label}"`);
+        }
+      }
+    } else if (node.type === "conditional") {
+      for (const branch of node.branches) {
+        validateActionRefs(branch.nodes, actions, diagnostics);
+      }
+    } else if (node.type === "section") {
+      validateActionRefs(node.nodes, actions, diagnostics);
+    }
+  }
+}
+
+function parseBlockLines(
+  lines: string[],
+  startIndex: number,
+  actions: Record<string, ActionDef>,
+  initialState: ParsedPanel["initialState"],
+  diagnostics: string[],
+  stopTokens?: Set<string>,
+): { nodes: PanelNode[]; nextIndex: number; stoppedBy?: string } {
+  const nodes: PanelNode[] = [];
+  let mdBuffer: string[] = [];
+  let i = startIndex;
+
+  const flushMd = () => {
+    const text = mdBuffer.join("\n").trim();
+    if (text) {
+      nodes.push({ type: "markdown", content: text });
+    }
+    mdBuffer = [];
+  };
+
+  while (i < lines.length) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+
+    // Check container end / branch tokens
+    if (stopTokens) {
+      if (trimmed === ":::" && stopTokens.has(":::")) {
+        flushMd();
+        return { nodes, nextIndex: i + 1, stoppedBy: ":::" };
+      }
+      if (trimmed === ":::else" && stopTokens.has(":::else")) {
+        flushMd();
+        return { nodes, nextIndex: i, stoppedBy: ":::else" };
+      }
+      if (/^:::elif\s+/.test(trimmed) && stopTokens.has(":::elif")) {
+        flushMd();
+        return { nodes, nextIndex: i, stoppedBy: ":::elif" };
+      }
+    }
+
+    // Fenced code blocks (```actions, ```html-frame, or regular markdown code block)
+    const fenceMatch = /^(`{3,})(.*)$/.exec(trimmed);
+    if (fenceMatch) {
+      const fence = fenceMatch[1];
+      const info = fenceMatch[2].trim();
+      const infoLower = info.toLowerCase();
+
+      if (infoLower === "actions" || infoLower === "panel-actions") {
+        flushMd();
+        const blockLines: string[] = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith(fence)) {
+          blockLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        parseActionsBlock(blockLines, actions, diagnostics);
+        continue;
+      }
+
+      if (infoLower.startsWith("html-frame") || infoLower.startsWith("html!")) {
+        flushMd();
+        const heightMatch = /\bheight=(\d+)/i.exec(info);
+        const blockLines: string[] = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith(fence)) {
+          blockLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        const body = blockLines.join("\n").trim();
+        const srcMatch = /^src\s*:\s*(.+)$/i.exec(body);
+        nodes.push({
+          type: "html-frame",
+          src: srcMatch ? stripQuotes(srcMatch[1]) : undefined,
+          html: srcMatch ? undefined : body,
+          height: heightMatch ? Number(heightMatch[1]) : undefined,
+          autoHeight: !heightMatch,
+        });
+        continue;
+      }
+
+      // Regular markdown fenced block: pass through verbatim!
+      mdBuffer.push(rawLine);
+      i += 1;
+      while (i < lines.length) {
+        mdBuffer.push(lines[i]);
+        if (lines[i].trim().startsWith(fence)) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    // :::controls / :::form
+    if (/^:::(?:controls|form)\b/i.test(trimmed)) {
+      flushMd();
+      const controls: ControlDef[] = [];
+      i += 1;
+      while (i < lines.length && lines[i].trim() !== ":::") {
+        const ctrl = parseControlLine(lines[i], diagnostics);
+        if (ctrl) {
+          controls.push(ctrl);
+          if (
+            ctrl.defaultValue !== undefined &&
+            !Object.prototype.hasOwnProperty.call(initialState, ctrl.key)
+          ) {
+            initialState[ctrl.key] = ctrl.defaultValue;
+          }
+        }
+        i += 1;
+      }
+      if (i < lines.length && lines[i].trim() === ":::") {
+        i += 1;
+      } else {
+        diagnostics.push("Unclosed :::controls block (missing ':::')");
+      }
+      if (controls.length > 0) {
+        nodes.push({ type: "controls", controls });
+      }
+      continue;
+    }
+
+    // :::metrics / :::kv
+    if (/^:::(?:metrics|kv)\b/i.test(trimmed)) {
+      flushMd();
+      const items: MetricDef[] = [];
+      i += 1;
+      while (i < lines.length && lines[i].trim() !== ":::") {
+        const metric = parseMetricLine(lines[i]);
+        if (metric) items.push(metric);
+        i += 1;
+      }
+      if (i < lines.length && lines[i].trim() === ":::") {
+        i += 1;
+      } else {
+        diagnostics.push("Unclosed :::metrics block (missing ':::')");
+      }
+      if (items.length > 0) {
+        nodes.push({ type: "metrics", items });
+      }
+      continue;
+    }
+
+    // :::output #id [view=...] [title=...] (always single-line leaf directive)
+    const outputMatch = /^:::output\b(.*)$/i.exec(trimmed);
+    if (outputMatch) {
+      flushMd();
+      const parsedOut = parseOutputHeader(outputMatch[1].trim());
+      nodes.push({
+        type: "output",
+        ...parsedOut,
+      });
+      i += 1;
+      continue;
+    }
+
+    // :::if <condition>
+    const ifMatch = /^:::if\s+(.+)$/i.exec(trimmed);
+    if (ifMatch) {
+      flushMd();
+      const branches: Array<{ condition: string | null; nodes: PanelNode[] }> = [];
+      let condition: string | null = ifMatch[1].trim();
+      i += 1;
+
+      let closedIf = false;
+      while (i <= lines.length) {
+        const res = parseBlockLines(
+          lines,
+          i,
+          actions,
+          initialState,
+          diagnostics,
+          new Set([":::", ":::else", ":::elif"]),
+        );
+        branches.push({ condition, nodes: res.nodes });
+        i = res.nextIndex;
+
+        if (res.stoppedBy === ":::elif" && i < lines.length) {
+          const elifLine = lines[i].trim();
+          condition = elifLine.replace(/^:::elif\s+/i, "").trim();
+          i += 1;
+        } else if (res.stoppedBy === ":::else" && i < lines.length) {
+          condition = null;
+          i += 1;
+        } else {
+          closedIf = res.stoppedBy === ":::";
+          break;
+        }
+      }
+      if (!closedIf) {
+        diagnostics.push(`Unclosed :::if block (${ifMatch[1].trim()})`);
+      }
+
+      nodes.push({ type: "conditional", branches });
+      continue;
+    }
+
+    // :::section Title [collapsed]  OR  :::card Title
+    const secMatch = /^:::(section|card)\s*(.*)$/i.exec(trimmed);
+    if (secMatch) {
+      flushMd();
+      const variant = secMatch[1].toLowerCase() as "section" | "card";
+      let titleRest = secMatch[2].trim();
+      let collapsed = false;
+      if (/\[collapsed\]$/i.test(titleRest)) {
+        collapsed = true;
+        titleRest = titleRest.replace(/\[collapsed\]$/i, "").trim();
+      }
+      const res = parseBlockLines(
+        lines,
+        i + 1,
+        actions,
+        initialState,
+        diagnostics,
+        new Set([":::"]),
+      );
+      if (res.stoppedBy !== ":::") {
+        diagnostics.push(`Unclosed :::${variant} block (${titleRest || "Section"})`);
+      }
+      nodes.push({
+        type: "section",
+        title: titleRest || "Section",
+        collapsed,
+        variant,
+        nodes: res.nodes,
+      });
+      i = res.nextIndex;
+      continue;
+    }
+
+    // Stray top-level ::: closing marker
+    if (!stopTokens && trimmed === ":::") {
+      diagnostics.push("Unexpected stray ':::' closing marker");
+      i += 1;
+      continue;
+    }
+
+    // Inline button row
+    const btnRow = tryParseButtonRow(rawLine);
+    if (btnRow) {
+      flushMd();
+      nodes.push({ type: "button-row", buttons: btnRow });
+      i += 1;
+      continue;
+    }
+
+    // Line with inline rich widgets ({{badge: ...}} / {{progress: ...}} / {{kv: ...}})
+    if (hasInlineWidget(rawLine)) {
+      flushMd();
+      nodes.push({ type: "inline-rich", line: rawLine });
+      i += 1;
+      continue;
+    }
+
+    // Standard Markdown line
+    mdBuffer.push(rawLine);
+    i += 1;
+  }
+
+  flushMd();
+  return { nodes, nextIndex: i };
+}
