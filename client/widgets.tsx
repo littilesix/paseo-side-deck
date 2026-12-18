@@ -401,7 +401,10 @@ function ActionButtonRow({
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
       {buttons.map((btn, idx) => {
         const buttonKey = `${rowKey}:btn:${idx}:${btn.actionRef ?? btn.label}`;
-        const isRunning = Boolean(runtime.runningActions[buttonKey]);
+        const isRunning = Boolean(
+          runtime.runningActions[buttonKey] ||
+            (btn.actionRef && runtime.runningActions[`cli:${btn.actionRef}`]),
+        );
         const label = interpolateTemplate(btn.label, ctx);
         const palette = buttonPalette(btn.tone, theme.colors);
 
@@ -790,16 +793,26 @@ function DynamicListControl({
 }) {
   const [options, setOptions] = useState<ControlOption[]>([]);
   const [loading, setLoading] = useState(false);
+  const envRef = useRef(env);
+  envRef.current = env;
+
+  const resolvedCmd = control.listCommand ? interpolateTemplate(control.listCommand, env.ctx) : "";
+  const commandUsesSessionCwd = Boolean(
+    control.listCommand && /\$PASEO_CWD|\$PWD|\{\{\s*(?:cwd|agent\.)/.test(control.listCommand),
+  );
+  const effectiveCwd = commandUsesSessionCwd
+    ? env.ctx.cwd || env.workspaceDir
+    : env.workspaceDir;
 
   const load = async () => {
-    if (!control.listCommand) return;
+    if (!resolvedCmd.trim()) return;
     setLoading(true);
     try {
-      const cmd = interpolateTemplate(control.listCommand, env.ctx);
-      const res = await env.runShell({
-        command: cmd,
-        cwd: env.ctx.cwd || env.workspaceDir,
-        env: buildRuntimeEnv(env.ctx),
+      const latestEnv = envRef.current;
+      const res = await latestEnv.runShell({
+        command: resolvedCmd,
+        cwd: effectiveCwd,
+        env: buildRuntimeEnv(latestEnv.ctx),
         timeoutMs: 15_000,
       });
       const parsed = res.stdout
@@ -829,8 +842,8 @@ function DynamicListControl({
 
   useEffect(() => {
     void load();
-    // Reload when command template or active workspace/session changes
-  }, [control.listCommand, env.ctx.cwd, env.ctx.agent.id]);
+    // Only re-run when the interpolated command or effective cwd actually changes
+  }, [resolvedCmd, effectiveCwd]);
 
   return (
     <SelectControl
@@ -1545,15 +1558,78 @@ type ResolvedMediaState =
       isSvg: boolean;
     };
 
+const MAX_MEDIA_CACHE_ITEMS = 12;
+const MAX_MEDIA_CACHE_BYTES_DESKTOP = 24 * 1024 * 1024;
+const MAX_MEDIA_CACHE_BYTES_COMPACT = 8 * 1024 * 1024;
+const resolvedMediaCache = new Map<string, { state: ResolvedMediaState; approxBytes: number }>();
+let resolvedMediaCacheBytes = 0;
+
+function estimateMediaStateBytes(value: ResolvedMediaState): number {
+  if (value.status === "ready") {
+    return value.uri.length * 2;
+  }
+  return 256;
+}
+
+function putMediaCache(key: string, value: ResolvedMediaState, compact: boolean): void {
+  const existing = resolvedMediaCache.get(key);
+  if (existing) {
+    resolvedMediaCacheBytes -= existing.approxBytes;
+    resolvedMediaCache.delete(key);
+  }
+  const approxBytes = estimateMediaStateBytes(value);
+  const maxBytes = compact ? MAX_MEDIA_CACHE_BYTES_COMPACT : MAX_MEDIA_CACHE_BYTES_DESKTOP;
+  if (approxBytes > maxBytes) return;
+
+  resolvedMediaCache.set(key, { state: value, approxBytes });
+  resolvedMediaCacheBytes += approxBytes;
+
+  while (
+    resolvedMediaCache.size > MAX_MEDIA_CACHE_ITEMS ||
+    resolvedMediaCacheBytes > maxBytes
+  ) {
+    const oldestKey = resolvedMediaCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = resolvedMediaCache.get(oldestKey);
+    if (oldest) resolvedMediaCacheBytes -= oldest.approxBytes;
+    resolvedMediaCache.delete(oldestKey);
+  }
+}
+
+function getMediaCache(key: string): ResolvedMediaState | undefined {
+  const entry = resolvedMediaCache.get(key);
+  if (!entry) return undefined;
+  // Refresh LRU recency
+  resolvedMediaCache.delete(key);
+  resolvedMediaCache.set(key, entry);
+  return entry.state;
+}
+
 function useResolvedMedia(
   rawSrc: string,
   preferredKind: "image" | "video" | "audio" | "auto",
   env: WidgetRenderEnv,
 ): ResolvedMediaState {
   const trimmed = rawSrc.trim();
-  const [state, setState] = useState<ResolvedMediaState>(() =>
-    trimmed ? { status: "loading" } : { status: "empty" },
-  );
+  const cacheKey = `${env.panelDir}::${env.workspaceDir}::${preferredKind}::${trimmed}`;
+  const readMediaRef = useRef(env.readMedia);
+  readMediaRef.current = env.readMedia;
+
+  const [state, setState] = useState<ResolvedMediaState>(() => {
+    if (!trimmed) return { status: "empty" };
+    if (isDataMediaUrl(trimmed) || isRemoteUrl(trimmed)) {
+      return {
+        status: "ready",
+        uri: trimmed,
+        resolvedPath: trimmed,
+        fileName: getDisplayMediaName(trimmed),
+        kind: detectMediaKind(trimmed, preferredKind),
+        isRemote: isRemoteUrl(trimmed),
+        isSvg: isSvgSource(trimmed),
+      };
+    }
+    return getMediaCache(cacheKey) ?? { status: "loading" };
+  });
 
   useEffect(() => {
     if (!trimmed) {
@@ -1573,10 +1649,16 @@ function useResolvedMedia(
       return;
     }
 
+    const cached = getMediaCache(cacheKey);
+    if (cached && cached.status === "ready") {
+      setState(cached);
+    } else {
+      setState({ status: "loading" });
+    }
+
     let cancelled = false;
-    setState({ status: "loading" });
-    void env
-      .readMedia({
+    void readMediaRef
+      .current({
         baseDir: env.panelDir,
         workspaceDir: env.workspaceDir,
         src: trimmed,
@@ -1584,17 +1666,19 @@ function useResolvedMedia(
       .then((res) => {
         if (cancelled) return;
         if (res.tooLarge || !res.dataUrl) {
-          setState({
+          const next: ResolvedMediaState = {
             status: "too-large",
             fileName: res.fileName,
             resolvedPath: res.resolvedPath,
             kind: res.kind,
             sizeBytes: res.sizeBytes,
             maxBytes: res.maxBytes,
-          });
+          };
+          putMediaCache(cacheKey, next, env.compact);
+          setState(next);
           return;
         }
-        setState({
+        const next: ResolvedMediaState = {
           status: "ready",
           uri: res.dataUrl,
           resolvedPath: res.resolvedPath,
@@ -1604,7 +1688,9 @@ function useResolvedMedia(
           sizeBytes: res.sizeBytes,
           isRemote: false,
           isSvg: isSvgSource(res.resolvedPath, res.mimeType),
-        });
+        };
+        putMediaCache(cacheKey, next, env.compact);
+        setState(next);
       })
       .catch((err) => {
         if (!cancelled) {
@@ -1618,7 +1704,7 @@ function useResolvedMedia(
     return () => {
       cancelled = true;
     };
-  }, [env.panelDir, env.readMedia, env.workspaceDir, preferredKind, trimmed]);
+  }, [cacheKey, env.panelDir, env.workspaceDir, preferredKind, trimmed]);
 
   return state;
 }
@@ -2265,19 +2351,34 @@ function HtmlFrameWidget({
     };
   }, [env.panelDir, env.workspaceDir, src]);
 
+  const latestCtxRef = useRef(env.ctx);
+  latestCtxRef.current = env.ctx;
+  const postTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const postRuntimeSnapshot = () => {
+    const cur = latestCtxRef.current;
     frameRef.current?.postMessage({
       type: "sidedeck:state",
-      agent: env.ctx.agent,
-      workspace: env.ctx.workspace,
-      activeFile: env.ctx.activeFile,
-      state: env.ctx.state,
-      data: env.ctx.data,
+      agent: cur.agent,
+      workspace: cur.workspace,
+      activeFile: cur.activeFile,
+      state: cur.state,
+      data: cur.data,
     });
   };
 
   useEffect(() => {
-    postRuntimeSnapshot();
+    if (postTimerRef.current) clearTimeout(postTimerRef.current);
+    postTimerRef.current = setTimeout(() => {
+      postTimerRef.current = null;
+      postRuntimeSnapshot();
+    }, 80);
+    return () => {
+      if (postTimerRef.current) {
+        clearTimeout(postTimerRef.current);
+        postTimerRef.current = null;
+      }
+    };
   }, [
     env.ctx.agent.id,
     env.ctx.agent.status,

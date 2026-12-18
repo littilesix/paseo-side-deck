@@ -185,16 +185,26 @@ export type PanelNode =
       connectDomains?: string[];
     };
 
+export type PanelRuntimeScope = "workspace" | "session";
+
+export interface PanelPresetDef {
+  name: string;
+  description?: string;
+  values: Record<string, string | number | boolean>;
+}
+
 export interface ParsedPanel {
   meta: {
     title?: string;
     icon?: string;
     description?: string;
     refreshMs?: number;
+    runtime?: PanelRuntimeScope;
   };
   initialState: Record<string, string | number | boolean>;
   dataSources: Record<string, DataSourceDef>;
   actions: Record<string, ActionDef>;
+  presets: PanelPresetDef[];
   nodes: PanelNode[];
   diagnostics: string[];
 }
@@ -373,6 +383,13 @@ function parseFrontmatter(
         meta.description = stripQuotes(val);
       } else if (key === "refresh" || key === "interval") {
         meta.refreshMs = parseDurationMs(stripQuotes(val));
+      } else if (key === "runtime" || key === "scope") {
+        const mode = stripQuotes(val).toLowerCase();
+        if (mode === "session" || mode === "agent") {
+          meta.runtime = "session";
+        } else if (mode === "workspace" || mode === "shared") {
+          meta.runtime = "workspace";
+        }
       }
       continue;
     }
@@ -1375,6 +1392,226 @@ function buildStepFromRecord(
   return null;
 }
 
+function splitPresetKeyValue(trimmed: string): { key: string; value: string } | null {
+  if (!trimmed) return null;
+  if (trimmed[0] === '"') {
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (trimmed[i] === "\\" && i + 1 < trimmed.length) {
+        i += 1;
+        continue;
+      }
+      if (trimmed[i] === '"') {
+        const rest = trimmed.slice(i + 1).trimStart();
+        if (!rest.startsWith(":")) return null;
+        let key = trimmed.slice(1, i);
+        try {
+          const parsed = JSON.parse(trimmed.slice(0, i + 1));
+          if (typeof parsed === "string") key = parsed;
+        } catch {
+          // keep slice fallback
+        }
+        return { key, value: rest.slice(1).trim() };
+      }
+    }
+    return null;
+  }
+
+  if (trimmed[0] === "'") {
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (trimmed[i] === "'" && trimmed[i + 1] === "'") {
+        i += 1;
+        continue;
+      }
+      if (trimmed[i] === "'") {
+        const rest = trimmed.slice(i + 1).trimStart();
+        if (!rest.startsWith(":")) return null;
+        const key = trimmed.slice(1, i).replace(/''/g, "'");
+        return { key, value: rest.slice(1).trim() };
+      }
+    }
+    return null;
+  }
+
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx <= 0) return null;
+  return {
+    key: trimmed.slice(0, colonIdx).trim(),
+    value: trimmed.slice(colonIdx + 1).trim(),
+  };
+}
+
+function parsePresetScalarValue(raw: string): string | number | boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed[0] === '"' && isSingleQuotedLiteral(trimmed)) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") return parsed;
+    } catch {
+      // fall through
+    }
+    return trimmed.slice(1, -1);
+  }
+  if (trimmed[0] === "'" && isSingleQuotedLiteral(trimmed)) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n)) return n;
+  }
+  return trimmed;
+}
+
+function parsePresetsBlock(
+  lines: string[],
+  presets: PanelPresetDef[],
+  diagnostics: string[],
+) {
+  let rootIndent: number | null = null;
+  let current: PanelPresetDef | null = null;
+  let inValuesBlock = false;
+  let valuesHeaderIndent = 0;
+
+  let multilineTarget: { scope: "desc" } | { scope: "value"; key: string } | null = null;
+  let multilineMinIndent = 0;
+  let multilineContentIndent: number | null = null;
+  let multilineLines: string[] = [];
+
+  const commitMultiline = () => {
+    if (!multilineTarget || !current) {
+      multilineTarget = null;
+      multilineLines = [];
+      multilineContentIndent = null;
+      return;
+    }
+    while (multilineLines.length > 0 && multilineLines[multilineLines.length - 1] === "") {
+      multilineLines.pop();
+    }
+    const text = multilineLines.join("\n");
+    if (multilineTarget.scope === "desc") {
+      current.description = text.trim() || undefined;
+    } else {
+      current.values[multilineTarget.key] = text;
+    }
+    multilineTarget = null;
+    multilineLines = [];
+    multilineContentIndent = null;
+  };
+
+  const commitPreset = () => {
+    commitMultiline();
+    if (!current || !current.name.trim()) {
+      current = null;
+      inValuesBlock = false;
+      return;
+    }
+    const idx = presets.findIndex((p) => p.name === current!.name);
+    if (idx !== -1) {
+      presets[idx] = current;
+    } else {
+      presets.push(current);
+    }
+    current = null;
+    inValuesBlock = false;
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    if (multilineTarget) {
+      if (!trimmed) {
+        multilineLines.push("");
+        continue;
+      }
+      if (indent >= multilineMinIndent) {
+        if (multilineContentIndent === null) {
+          multilineContentIndent = indent;
+        }
+        const stripCols = Math.min(multilineContentIndent, indent);
+        multilineLines.push(rawLine.slice(stripCols));
+        continue;
+      }
+      commitMultiline();
+    }
+
+    if (!trimmed || trimmed.startsWith("#")) continue;
+
+    if (rootIndent === null) {
+      rootIndent = indent;
+    }
+
+    if (indent <= rootIndent) {
+      commitPreset();
+      const kv = splitPresetKeyValue(trimmed);
+      if (!kv || !kv.key.trim()) {
+        diagnostics.push(`Invalid preset entry in \`\`\`presets block: "${trimmed}"`);
+        continue;
+      }
+      current = {
+        name: kv.key.trim(),
+        values: {},
+      };
+      inValuesBlock = false;
+      continue;
+    }
+
+    if (!current) continue;
+
+    if (inValuesBlock && indent <= valuesHeaderIndent) {
+      inValuesBlock = false;
+    }
+
+    const kv = splitPresetKeyValue(trimmed);
+    if (!kv || !kv.key.trim()) continue;
+
+    if (inValuesBlock) {
+      if (isYamlBlockScalar(kv.value)) {
+        multilineTarget = { scope: "value", key: kv.key.trim() };
+        multilineMinIndent = indent + 1;
+        multilineContentIndent = null;
+        multilineLines = [];
+      } else {
+        current.values[kv.key.trim()] = parsePresetScalarValue(kv.value);
+      }
+      continue;
+    }
+
+    const lowerKey = kv.key.trim().toLowerCase();
+    if (lowerKey === "values" && !kv.value) {
+      inValuesBlock = true;
+      valuesHeaderIndent = indent;
+      continue;
+    }
+    if (lowerKey === "desc" || lowerKey === "description") {
+      if (isYamlBlockScalar(kv.value)) {
+        multilineTarget = { scope: "desc" };
+        multilineMinIndent = indent + 1;
+        multilineContentIndent = null;
+        multilineLines = [];
+      } else {
+        const parsedDesc = String(parsePresetScalarValue(kv.value)).trim();
+        current.description = parsedDesc || undefined;
+      }
+      continue;
+    }
+
+    // Flat shorthand: allow `key: value` directly under preset name
+    if (isYamlBlockScalar(kv.value)) {
+      multilineTarget = { scope: "value", key: kv.key.trim() };
+      multilineMinIndent = indent + 1;
+      multilineContentIndent = null;
+      multilineLines = [];
+    } else {
+      current.values[kv.key.trim()] = parsePresetScalarValue(kv.value);
+    }
+  }
+
+  commitPreset();
+}
+
 function hasInlineWidget(line: string): boolean {
   return /\{\{\s*(?:badge|progress|kv)\s*:/.test(line);
 }
@@ -1387,6 +1624,7 @@ export function parsePanelDocument(source: string): ParsedPanel {
   const initialState: ParsedPanel["initialState"] = {};
   const dataSources: ParsedPanel["dataSources"] = {};
   const actions: ParsedPanel["actions"] = {};
+  const presets: PanelPresetDef[] = [];
   const diagnostics: string[] = [];
 
   let startIdx = 0;
@@ -1410,7 +1648,7 @@ export function parsePanelDocument(source: string): ParsedPanel {
   }
 
   const bodyLines = allLines.slice(startIdx);
-  const { nodes } = parseBlockLines(bodyLines, 0, actions, initialState, diagnostics);
+  const { nodes } = parseBlockLines(bodyLines, 0, actions, presets, initialState, diagnostics);
 
   validateActionRefs(nodes, actions, diagnostics);
 
@@ -1419,6 +1657,7 @@ export function parsePanelDocument(source: string): ParsedPanel {
     initialState,
     dataSources,
     actions,
+    presets,
     nodes,
     diagnostics,
   };
@@ -1450,6 +1689,7 @@ function parseBlockLines(
   lines: string[],
   startIndex: number,
   actions: Record<string, ActionDef>,
+  presets: PanelPresetDef[],
   initialState: ParsedPanel["initialState"],
   diagnostics: string[],
   stopTokens?: Set<string>,
@@ -1503,6 +1743,19 @@ function parseBlockLines(
         }
         if (i < lines.length) i += 1;
         parseActionsBlock(blockLines, actions, diagnostics);
+        continue;
+      }
+
+      if (infoLower === "presets" || infoLower === "panel-presets") {
+        flushMd();
+        const blockLines: string[] = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith(fence)) {
+          blockLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        parsePresetsBlock(blockLines, presets, diagnostics);
         continue;
       }
 
@@ -1638,6 +1891,7 @@ function parseBlockLines(
           lines,
           i,
           actions,
+          presets,
           initialState,
           diagnostics,
           new Set([":::", ":::else", ":::elif"]),
@@ -1680,6 +1934,7 @@ function parseBlockLines(
         lines,
         i + 1,
         actions,
+        presets,
         initialState,
         diagnostics,
         new Set([":::"]),

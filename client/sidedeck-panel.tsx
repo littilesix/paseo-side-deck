@@ -37,13 +37,22 @@ import {
   readPanelFileRpc,
   readPanelMediaRpc,
   runShellRpc,
+  scalarValueSchema,
+  type ScalarValue,
   watchPanelsSub,
+  watchRuntimeSub,
 } from "../shared/contracts";
 import { buildRuntimeEnv, interpolateTemplate, type RuntimeEvalContext } from "../shared/expr";
 import { type ActionStep, type ButtonDef, parsePanelDocument } from "../shared/panel-parser";
 import { type ActionExecutionEnv, runActionSteps } from "./action-runner";
 import { messages, type SideDeckTranslate } from "./messages";
-import { runtimeStore, usePanelRuntime } from "./runtime-store";
+import { PresetsModal } from "./presets-modal";
+import {
+  type LocalCachedBucket,
+  runtimeStore,
+  type SessionPanelRuntime,
+  usePanelRuntime,
+} from "./runtime-store";
 import { PanelNodeList, ToneBadge } from "./widgets";
 
 const MONO_FONT = Platform.select({ ios: "Menlo", default: "monospace" });
@@ -52,9 +61,89 @@ export const deckParamsSchema = z.object({
   path: z.string().optional(),
 });
 
+const localCachedOutputSchema = z.object({
+  text: z.string(),
+  exitCode: z.number().nullable().default(0),
+  command: z.string().default(""),
+  updatedAt: z.number(),
+});
+
+const localCachedBucketSchema = z.object({
+  state: z.record(z.string(), scalarValueSchema).default({}),
+  outputs: z.record(z.string(), localCachedOutputSchema).default({}),
+  updatedAt: z.number(),
+});
+
 const tabStateSchema = z.object({
   selectedPanelId: z.string().default(""),
+  localCache: z.record(z.string(), localCachedBucketSchema).default({}),
 });
+
+const fileTabStateSchema = z.object({
+  localCache: z.record(z.string(), localCachedBucketSchema).default({}),
+});
+
+const MAX_L1_STATE_STRING_CHARS = 1024;
+const MAX_L1_OUTPUT_CHARS = 2048;
+const MAX_L1_OUTPUTS_PER_BUCKET = 6;
+const MAX_L1_BUCKETS = 6;
+const MAX_L1_TOTAL_CHARS = 16_000;
+
+function buildCompactLocalCachePayload(runtime: SessionPanelRuntime): {
+  state: Record<string, ScalarValue>;
+  outputs: LocalCachedBucket["outputs"];
+  signature: string;
+} {
+  const compactState: Record<string, ScalarValue> = {};
+  for (const [k, v] of Object.entries(runtime.state)) {
+    if (typeof v === "string") {
+      if (v.length <= MAX_L1_STATE_STRING_CHARS) {
+        compactState[k] = v;
+      }
+    } else if (typeof v === "boolean") {
+      compactState[k] = v;
+    } else if (typeof v === "number" && Number.isFinite(v)) {
+      compactState[k] = v;
+    }
+  }
+
+  const completedOutputs = Object.entries(runtime.outputs)
+    .filter(([, ch]) => !ch.running && ch.text.trim().length > 0 && ch.text.length <= MAX_L1_OUTPUT_CHARS)
+    .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+    .slice(0, MAX_L1_OUTPUTS_PER_BUCKET);
+
+  const compactOutputs: LocalCachedBucket["outputs"] = {};
+  for (const [id, ch] of completedOutputs) {
+    compactOutputs[id] = {
+      text: ch.text,
+      exitCode: ch.exitCode,
+      command: ch.command.slice(0, 240),
+      updatedAt: ch.updatedAt,
+    };
+  }
+
+  const signature = JSON.stringify({ state: compactState, outputs: compactOutputs });
+  return { state: compactState, outputs: compactOutputs, signature };
+}
+
+function mergeLocalCacheMap(
+  prev: Record<string, LocalCachedBucket>,
+  bucketKey: string,
+  entry: LocalCachedBucket,
+): Record<string, LocalCachedBucket> {
+  const entries = Object.entries({
+    ...prev,
+    [bucketKey]: entry,
+  }).sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+
+  const bounded = entries.slice(0, MAX_L1_BUCKETS);
+  let next: Record<string, LocalCachedBucket> = Object.fromEntries(bounded);
+  while (bounded.length > 1 && JSON.stringify(next).length > MAX_L1_TOTAL_CHARS) {
+    bounded.pop();
+    next = Object.fromEntries(bounded);
+  }
+  return next;
+}
 
 function basename(filePath: string): string {
   if (!filePath) return "";
@@ -131,11 +220,40 @@ interface SideDeckCanvasProps {
   workspaceId: string;
   panel: PanelFileRecord | null;
   subscribeShell: PluginClientContext["subscribe"];
+  getComposers: PluginClientContext["composers"];
+  localCache?: Record<string, LocalCachedBucket>;
+  onPersistLocalCache?: (bucketKey: string, entry: LocalCachedBucket) => void;
   headerTrailing?: ReactNode;
   headerBelowSession?: ReactNode;
   emptyState?: ReactNode;
   onEditSource?: (panelPath: string) => void;
   onParsedTitle?: (title: string | null) => void;
+  onFocusPanel?: (panelPath: string, panelId: string) => void;
+}
+
+/**
+ * Isolated composer prompt subscriber: only mounted when a `.panel` file actually references
+ * `composer.prompt`, so typing in chat triggers ZERO re-renders on normal panels.
+ */
+function ComposerPromptBridge({
+  activeAgentId,
+  onPromptChange,
+}: {
+  activeAgentId: string | null;
+  onPromptChange: (prompt: string) => void;
+}) {
+  const selector = useMemo(
+    () => (activeAgentId ? { agentId: activeAgentId } : { focused: true as const }),
+    [activeAgentId],
+  );
+  const composers = useComposers(selector);
+  const prompt = composers[0]?.prompt ?? "";
+
+  useEffect(() => {
+    onPromptChange(prompt);
+  }, [onPromptChange, prompt]);
+
+  return null;
 }
 
 function SideDeckCanvas({
@@ -144,11 +262,15 @@ function SideDeckCanvas({
   workspaceId,
   panel,
   subscribeShell,
+  getComposers,
+  localCache,
+  onPersistLocalCache,
   headerTrailing,
   headerBelowSession,
   emptyState,
   onEditSource,
   onParsedTitle,
+  onFocusPanel,
 }: SideDeckCanvasProps) {
   const paseo = usePaseo();
   const toast = useToast();
@@ -169,6 +291,7 @@ function SideDeckCanvas({
   const [guideOpen, setGuideOpen] = useState(false);
   const [guideLoading, setGuideLoading] = useState(false);
   const [guideDoc, setGuideDoc] = useState<{ content: string; path: string | null } | null>(null);
+  const [presetsOpen, setPresetsOpen] = useState(false);
 
   const openGuideModal = useCallback(() => {
     setGuideOpen(true);
@@ -190,6 +313,15 @@ function SideDeckCanvas({
       });
   }, [getPanelGuide, locale, t]);
 
+  const usesComposerPrompt = useMemo(
+    () => Boolean(panel?.content && /\bcomposer\.prompt\b/.test(panel.content)),
+    [panel?.content],
+  );
+  const usesMetadata = useMemo(
+    () => Boolean(panel?.content && /\bmetadata\b/.test(panel.content)),
+    [panel?.content],
+  );
+
   const workspace = useWorkspace(workspaceId, (ws) => ({
     id: ws.id,
     name: ws.name,
@@ -197,8 +329,9 @@ function SideDeckCanvas({
     directory: ws.directory,
     branch: ws.branch,
     status: ws.status,
-    diffStat: ws.diffStat,
-    metadata: ws.metadata,
+    diffAdditions: ws.diffStat?.additions ?? 0,
+    diffDeletions: ws.diffStat?.deletions ?? 0,
+    metadata: usesMetadata ? ws.metadata : null,
   }));
 
   const workspaceDir = workspace?.directory ?? "";
@@ -277,15 +410,26 @@ function SideDeckCanvas({
     cwd: ag.cwd,
     backgroundWorkCount: ag.backgroundWork.count,
     requiresAttention: ag.requiresAttention,
-    metadata: ag.metadata,
+    metadata: usesMetadata ? ag.metadata : null,
   }));
 
-  const composerSelector = useMemo(
-    () => (activeAgentId ? { agentId: activeAgentId } : { focused: true as const }),
-    [activeAgentId],
-  );
-  const composers = useComposers(composerSelector);
-  const activeComposer = composers[0] ?? null;
+  const [composerPrompt, setComposerPrompt] = useState("");
+  useEffect(() => {
+    if (!usesComposerPrompt) {
+      setComposerPrompt("");
+    }
+  }, [usesComposerPrompt]);
+
+  const resolveActiveComposer = useCallback(() => {
+    try {
+      const list = getComposers(
+        activeAgentId ? { agentId: activeAgentId } : { focused: true as const },
+      );
+      return list[0] ?? null;
+    } catch {
+      return null;
+    }
+  }, [activeAgentId, getComposers]);
 
   const parsedPanel = useMemo(
     () => (panel ? parsePanelDocument(panel.content) : null),
@@ -296,22 +440,81 @@ function SideDeckCanvas({
     onParsedTitle?.(parsedPanel?.meta.title ?? null);
   }, [onParsedTitle, parsedPanel?.meta.title]);
 
-  // Session-isolated runtime bucket key
-  const sessionKey = activeAgent?.id
-    ? `agent:${activeAgent.id}`
-    : `workspace:${workspaceId}`;
+  // Runtime scope defaults to workspace-shared so switching chat windows keeps tabs,
+  // controls, and generated media/outputs intact (only read-only {{agent.*}} / send: targets change).
+  // Panels may opt into strict per-session isolation with `runtime: session` in frontmatter.
+  const runtimeScope = parsedPanel?.meta.runtime ?? "workspace";
+  const sessionKey =
+    runtimeScope === "session" && activeAgent?.id
+      ? `agent:${activeAgent.id}`
+      : `workspace:${workspaceId}`;
   const bucketKey = panel
     ? runtimeStore.makeKey(sessionKey, panel.id)
     : `${sessionKey}::none`;
 
   const runtime = usePanelRuntime(bucketKey);
 
-  // Seed default state values whenever panel or session changes
-  useEffect(() => {
-    if (parsedPanel && panel) {
-      runtimeStore.ensureDefaults(bucketKey, parsedPanel.initialState);
+  // Sync live runtime state, outputs, and focus requests from the daemon Runtime Hub
+  const lastFocusIdRef = useRef<number>(0);
+  const runtimeWatchInput = useMemo(() => ({ sessionKey }), [sessionKey]);
+  useSubscription(watchRuntimeSub, runtimeWatchInput, (ev) => {
+    runtimeStore.applyServerSessionSnapshot(ev.sessionKey, ev.buckets);
+    if (
+      ev.focusRequest &&
+      ev.focusRequest.id > lastFocusIdRef.current &&
+      Date.now() - ev.focusRequest.requestedAt < 12_000
+    ) {
+      lastFocusIdRef.current = ev.focusRequest.id;
+      onFocusPanel?.(ev.focusRequest.panelPath, ev.focusRequest.panelId);
     }
+  });
+
+  // Hydrate L1 client local cache (from tab.state) immediately on panel/bucket switch,
+  // then fill any missing defaults so reload restores the previous tab/controls/media at 0ms.
+  const localCacheRef = useRef(localCache);
+  localCacheRef.current = localCache;
+  const onPersistLocalCacheRef = useRef(onPersistLocalCache);
+  onPersistLocalCacheRef.current = onPersistLocalCache;
+  const lastSavedCacheSigRef = useRef<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!parsedPanel || !panel) return;
+    const cached = localCacheRef.current?.[bucketKey];
+    if (cached) {
+      runtimeStore.hydrateLocalCache(bucketKey, cached);
+      lastSavedCacheSigRef.current[bucketKey] = JSON.stringify({
+        state: cached.state,
+        outputs: cached.outputs,
+      });
+    }
+    runtimeStore.ensureDefaults(bucketKey, parsedPanel.initialState);
   }, [bucketKey, parsedPanel, panel]);
+
+  // Debounced L1 mirror of current panel state + lightweight outputs into Paseo `tab.state`
+  useEffect(() => {
+    if (!panel || !parsedPanel || !onPersistLocalCacheRef.current) return;
+    const { state: compactState, outputs: compactOutputs, signature } =
+      buildCompactLocalCachePayload(runtime);
+    if (
+      Object.keys(compactState).length === 0 &&
+      Object.keys(compactOutputs).length === 0
+    ) {
+      return;
+    }
+    if (lastSavedCacheSigRef.current[bucketKey] === signature) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (lastSavedCacheSigRef.current[bucketKey] === signature) return;
+      lastSavedCacheSigRef.current[bucketKey] = signature;
+      onPersistLocalCacheRef.current?.(bucketKey, {
+        state: compactState,
+        outputs: compactOutputs,
+        updatedAt: Date.now(),
+      });
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [bucketKey, panel, parsedPanel, runtime.outputs, runtime.state]);
 
   const evalCtx: RuntimeEvalContext = useMemo(() => {
     const effectiveCwd = activeAgent?.cwd || workspaceDir;
@@ -321,10 +524,10 @@ function SideDeckCanvas({
         id: activeAgent?.id ?? "",
         title: activeAgent?.title ?? "",
         status: activeAgent?.status ?? "none",
-        provider: activeAgent?.provider ?? activeComposer?.agent.provider ?? "",
-        model: activeAgent?.model ?? activeComposer?.agent.model ?? "",
-        mode: activeAgent?.currentModeId ?? activeComposer?.agent.mode ?? "",
-        thinking: activeAgent?.thinkingOptionId ?? activeComposer?.agent.thinking ?? "",
+        provider: activeAgent?.provider ?? "",
+        model: activeAgent?.model ?? "",
+        mode: activeAgent?.currentModeId ?? "",
+        thinking: activeAgent?.thinkingOptionId ?? "",
         cwd: activeAgent?.cwd ?? "",
         backgroundWork: activeAgent?.backgroundWorkCount ?? 0,
         requiresAttention: activeAgent?.requiresAttention ?? false,
@@ -338,13 +541,13 @@ function SideDeckCanvas({
         branch: workspace?.branch ?? "",
         status: workspace?.status ?? "",
         diff: {
-          additions: workspace?.diffStat?.additions ?? 0,
-          deletions: workspace?.diffStat?.deletions ?? 0,
+          additions: workspace?.diffAdditions ?? 0,
+          deletions: workspace?.diffDeletions ?? 0,
         },
         metadata: (workspace?.metadata as Record<string, unknown>) ?? {},
       },
       composer: {
-        prompt: activeComposer?.prompt ?? "",
+        prompt: usesComposerPrompt ? composerPrompt : "",
       },
       panel: {
         name: panel?.name ?? "",
@@ -364,13 +567,14 @@ function SideDeckCanvas({
     };
   }, [
     activeAgent,
-    activeComposer,
+    composerPrompt,
     layoutInfo.activeFile,
     panel,
     runtime.data,
     runtime.lastExitCode,
     runtime.lastOutput,
     runtime.state,
+    usesComposerPrompt,
     workspace,
     workspaceDir,
     workspaceId,
@@ -458,6 +662,7 @@ function SideDeckCanvas({
   } | null>(null);
 
   const makeExecEnv = useCallback((): ActionExecutionEnv => {
+    const liveComposer = resolveActiveComposer();
     return {
       bucketKey,
       panelName: parsedPanel?.meta.title || panel?.name || "SideDeck",
@@ -465,9 +670,9 @@ function SideDeckCanvas({
       workspaceId,
       workspaceDir,
       activeAgentId: activeAgent?.id ?? null,
-      activeAgentProvider: activeAgent?.provider ?? activeComposer?.agent.provider ?? null,
-      activeAgentModel: activeAgent?.model ?? activeComposer?.agent.model ?? null,
-      composer: activeComposer,
+      activeAgentProvider: activeAgent?.provider ?? liveComposer?.agent.provider ?? null,
+      activeAgentModel: activeAgent?.model ?? liveComposer?.agent.model ?? null,
+      composer: liveComposer,
       paseo,
       workspaceLayout,
       toast,
@@ -477,6 +682,7 @@ function SideDeckCanvas({
       appendTimeline,
       getContext: () => ({
         ...ctxRef.current,
+        composer: { prompt: resolveActiveComposer()?.prompt ?? ctxRef.current.composer.prompt },
         state: runtimeStore.getSnapshot(bucketKey).state,
         data: runtimeStore.getSnapshot(bucketKey).data,
         lastOutput: runtimeStore.getSnapshot(bucketKey).lastOutput,
@@ -486,7 +692,6 @@ function SideDeckCanvas({
     };
   }, [
     activeAgent,
-    activeComposer,
     appendTimeline,
     bucketKey,
     compact,
@@ -494,6 +699,7 @@ function SideDeckCanvas({
     parsedPanel?.meta.title,
     paseo,
     refreshData,
+    resolveActiveComposer,
     runShell,
     subscribeShell,
     t,
@@ -573,6 +779,12 @@ function SideDeckCanvas({
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+      {usesComposerPrompt ? (
+        <ComposerPromptBridge
+          activeAgentId={activeAgentId}
+          onPromptChange={setComposerPrompt}
+        />
+      ) : null}
       {/* Header bar */}
       <View
         style={{
@@ -614,6 +826,44 @@ function SideDeckCanvas({
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
             {panel ? (
               <>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("presetsButton")}
+                  onPress={() => setPresetsOpen(true)}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 3,
+                    paddingHorizontal: parsedPanel && parsedPanel.presets.length > 0 ? 7 : iconBtnPad,
+                    paddingVertical: iconBtnPad,
+                    borderRadius: 6,
+                    backgroundColor:
+                      parsedPanel && parsedPanel.presets.length > 0
+                        ? `${theme.colors.accent}1f`
+                        : theme.colors.surface1,
+                  }}
+                >
+                  <Icon
+                    name="Bookmark"
+                    size={13}
+                    color={
+                      parsedPanel && parsedPanel.presets.length > 0
+                        ? theme.colors.accent
+                        : theme.colors.foregroundMuted
+                    }
+                  />
+                  {parsedPanel && parsedPanel.presets.length > 0 ? (
+                    <Text
+                      style={{
+                        color: theme.colors.accent,
+                        fontSize: 10,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {parsedPanel.presets.length}
+                    </Text>
+                  ) : null}
+                </Pressable>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={t("refreshData")}
@@ -772,6 +1022,21 @@ function SideDeckCanvas({
         </ScrollView>
       )}
 
+      {/* Presets modal */}
+      {panel && parsedPanel ? (
+        <PresetsModal
+          open={presetsOpen}
+          onOpenChange={setPresetsOpen}
+          theme={theme}
+          panel={panel}
+          parsedPanel={parsedPanel}
+          workspaceDir={workspaceDir}
+          bucketKey={bucketKey}
+          currentState={runtime.state}
+          t={t}
+        />
+      ) : null}
+
       {/* Guide modal */}
       <Modal
         title={t("guideModalTitle")}
@@ -904,6 +1169,7 @@ function SideDeckCanvas({
  */
 export function createSideDeckPanelComponent(
   subscribeShell: PluginClientContext["subscribe"],
+  getComposers: PluginClientContext["composers"],
 ) {
   return function SideDeckPanel({
     theme,
@@ -956,7 +1222,36 @@ export function createSideDeckPanelComponent(
 
     const [tabState, setTabState] = useTabState(tab, tabStateSchema, {
       selectedPanelId: "",
+      localCache: {},
     });
+    const tabStateRef = useRef(tabState);
+    tabStateRef.current = tabState;
+
+    const setSelectedPanelId = useCallback(
+      (selectedPanelId: string) => {
+        if (tabStateRef.current.selectedPanelId === selectedPanelId) return;
+        const next = {
+          selectedPanelId,
+          localCache: tabStateRef.current.localCache,
+        };
+        tabStateRef.current = next;
+        setTabState(next);
+      },
+      [setTabState],
+    );
+
+    const handlePersistLocalCache = useCallback(
+      (bucketKey: string, entry: LocalCachedBucket) => {
+        const nextCache = mergeLocalCacheMap(tabStateRef.current.localCache, bucketKey, entry);
+        const next = {
+          selectedPanelId: tabStateRef.current.selectedPanelId,
+          localCache: nextCache,
+        };
+        tabStateRef.current = next;
+        setTabState(next);
+      },
+      [setTabState],
+    );
 
     // When targeted with `params.path` (e.g. from file click or edit-source handoff), select that panel
     useEffect(() => {
@@ -968,7 +1263,7 @@ export function createSideDeckPanelComponent(
       );
       if (match) {
         setExtraPanel(null);
-        setTabState({ selectedPanelId: match.id });
+        setSelectedPanelId(match.id);
         return;
       }
 
@@ -978,7 +1273,7 @@ export function createSideDeckPanelComponent(
         .then((res) => {
           if (!cancelled) {
             setExtraPanel(res.panel);
-            setTabState({ selectedPanelId: res.panel.id });
+            setSelectedPanelId(res.panel.id);
           }
         })
         .catch(() => {
@@ -987,7 +1282,7 @@ export function createSideDeckPanelComponent(
       return () => {
         cancelled = true;
       };
-    }, [params.path, revision, panels, readPanelFile, setTabState, workspaceDir]);
+    }, [params.path, revision, panels, readPanelFile, setSelectedPanelId, workspaceDir]);
 
     const allPanels = useMemo(() => {
       if (!extraPanel) return panels;
@@ -1028,7 +1323,7 @@ export function createSideDeckPanelComponent(
         setPanels(refreshed.panels);
         const createdRec = refreshed.panels.find((p) => p.path === res.path);
         if (createdRec) {
-          setTabState({ selectedPanelId: createdRec.id });
+          setSelectedPanelId(createdRec.id);
         }
         openPanelSourceInMainPane(workspaceLayout, res.path, { compact: layout.compact });
       } catch (err) {
@@ -1051,7 +1346,7 @@ export function createSideDeckPanelComponent(
                 <Pressable
                   key={p.id}
                   accessibilityRole="button"
-                  onPress={() => setTabState({ selectedPanelId: p.id })}
+                  onPress={() => setSelectedPanelId(p.id)}
                   style={{
                     flexDirection: "row",
                     alignItems: "center",
@@ -1175,6 +1470,17 @@ export function createSideDeckPanelComponent(
           compact={layout.compact}
           workspaceId={workspaceId}
           panel={selectedPanel}
+          getComposers={getComposers}
+          localCache={tabState.localCache}
+          onPersistLocalCache={handlePersistLocalCache}
+          onFocusPanel={(panelPath, panelId) => {
+            const match = allPanels.find(
+              (p) => p.id === panelId || p.path === panelPath || p.relativePath === panelPath,
+            );
+            if (match && match.id !== selectedPanel?.id) {
+              setSelectedPanelId(match.id);
+            }
+          }}
           subscribeShell={subscribeShell}
           headerTrailing={
             <Pressable
@@ -1322,6 +1628,7 @@ export function createSideDeckPanelComponent(
  */
 export function createSideDeckFilePanelComponent(
   subscribeShell: PluginClientContext["subscribe"],
+  getComposers: PluginClientContext["composers"],
 ) {
   return function SideDeckFilePanel({
     theme,
@@ -1336,6 +1643,23 @@ export function createSideDeckFilePanelComponent(
     const fileState = useFileText(file);
     const { setTitle } = tab;
     const iconBtnPad = layout.compact ? 8 : 5;
+
+    const [fileTabState, setFileTabState] = useTabState(tab, fileTabStateSchema, {
+      localCache: {},
+    });
+    const fileTabStateRef = useRef(fileTabState);
+    fileTabStateRef.current = fileTabState;
+
+    const handlePersistFileLocalCache = useCallback(
+      (bucketKey: string, entry: LocalCachedBucket) => {
+        const next = {
+          localCache: mergeLocalCacheMap(fileTabStateRef.current.localCache, bucketKey, entry),
+        };
+        fileTabStateRef.current = next;
+        setFileTabState(next);
+      },
+      [setFileTabState],
+    );
 
     // Enforce sidebar-only display on desktop: if opened in a main pane, snap into Explorer!
     const myPane = useWorkspaceLayout(workspaceId, (state) => {
@@ -1427,6 +1751,9 @@ export function createSideDeckFilePanelComponent(
         workspaceId={workspaceId}
         panel={panelRecord}
         subscribeShell={subscribeShell}
+        getComposers={getComposers}
+        localCache={fileTabState.localCache}
+        onPersistLocalCache={handlePersistFileLocalCache}
         onParsedTitle={handleParsedTitle}
         headerTrailing={
           <Pressable

@@ -1,8 +1,14 @@
 import { watch, type FSWatcher } from "node:fs";
-import { mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { MediaKind, PanelFileRecord } from "../shared/contracts";
+import type { MediaKind, PanelFileRecord, PanelPresetRecord, ScalarValue } from "../shared/contracts";
+import { parsePanelDocument } from "../shared/panel-parser";
+import {
+  deletePresetFromList,
+  upsertPresetList,
+  upsertPresetsInPanelSource,
+} from "../shared/presets";
 import {
   getGlobalStarterPanel,
   getWorkspaceStarterPanel,
@@ -428,6 +434,204 @@ export async function readSinglePanelFile(input: {
   };
 }
 
+const panelWriteQueues = new Map<string, Promise<unknown>>();
+
+async function withPanelWriteLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = panelWriteQueues.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  panelWriteQueues.set(key, next);
+  try {
+    return await next;
+  } finally {
+    if (panelWriteQueues.get(key) === next) {
+      panelWriteQueues.delete(key);
+    }
+  }
+}
+
+async function resolveEditablePanelPath(input: {
+  workspaceDir: string;
+  configuredGlobalDir?: string;
+  panelPath: string;
+}): Promise<string> {
+  const trimmed = input.panelPath.trim();
+  const resolvedPath = path.isAbsolute(trimmed)
+    ? path.resolve(trimmed)
+    : path.resolve(input.workspaceDir || os.homedir(), trimmed);
+
+  if (!isPanelFilename(path.basename(resolvedPath))) {
+    throw new Error("Only .panel files can store SideDeck presets");
+  }
+
+  const allowedRoots = [
+    input.workspaceDir,
+    resolveGlobalPanelsDir(input.configuredGlobalDir),
+    path.join(os.homedir(), ".paseo"),
+  ].filter(Boolean);
+
+  const allowed = await isPathWithinRoots(resolvedPath, allowedRoots);
+  if (!allowed) {
+    throw new Error("Access denied: panel path is outside allowed workspace/global panel roots");
+  }
+
+  const st = await stat(resolvedPath);
+  if (!st.isFile()) {
+    throw new Error(`Panel path is not a file: ${resolvedPath}`);
+  }
+  if (st.size > MAX_PANEL_BYTES) {
+    throw new Error(`Panel file exceeds ${MAX_PANEL_BYTES} bytes: ${resolvedPath}`);
+  }
+
+  try {
+    return await realpath(resolvedPath);
+  } catch {
+    return resolvedPath;
+  }
+}
+
+async function atomicWritePanelFile(realFilePath: string, content: string): Promise<number> {
+  const dir = path.dirname(realFilePath);
+  const base = path.basename(realFilePath);
+  const tmpPath = path.join(
+    dir,
+    `.${base}.sidedeck-${process.pid}-${Date.now().toString(36)}.tmp`,
+  );
+  try {
+    await writeFile(tmpPath, content, "utf8");
+    await rename(tmpPath, realFilePath);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+  const st = await stat(realFilePath);
+  return st.mtimeMs;
+}
+
+export async function savePanelPreset(input: {
+  workspaceDir: string;
+  configuredGlobalDir?: string;
+  panelPath: string;
+  name: string;
+  previousName?: string;
+  description?: string;
+  values: Record<string, ScalarValue>;
+}): Promise<{ ok: boolean; presets: PanelPresetRecord[]; mtimeMs: number }> {
+  const realTarget = await resolveEditablePanelPath(input);
+  return withPanelWriteLock(realTarget, async () => {
+    const source = await readFile(realTarget, "utf8");
+    const parsed = parsePanelDocument(source);
+    const nextPresets = upsertPresetList(parsed.presets, {
+      name: input.name,
+      previousName: input.previousName,
+      description: input.description,
+      values: input.values,
+    });
+    const nextSource = upsertPresetsInPanelSource(source, nextPresets);
+    if (Buffer.byteLength(nextSource, "utf8") > MAX_PANEL_BYTES) {
+      throw new Error(`Updated .panel file exceeds ${MAX_PANEL_BYTES} bytes limit`);
+    }
+    const mtimeMs = await atomicWritePanelFile(realTarget, nextSource);
+    return { ok: true, presets: nextPresets, mtimeMs };
+  });
+}
+
+export async function deletePanelPreset(input: {
+  workspaceDir: string;
+  configuredGlobalDir?: string;
+  panelPath: string;
+  name: string;
+}): Promise<{ ok: boolean; removed: boolean; presets: PanelPresetRecord[]; mtimeMs: number }> {
+  const realTarget = await resolveEditablePanelPath(input);
+  return withPanelWriteLock(realTarget, async () => {
+    const source = await readFile(realTarget, "utf8");
+    const parsed = parsePanelDocument(source);
+    const { presets: nextPresets, removed } = deletePresetFromList(parsed.presets, input.name);
+    if (!removed) {
+      const st = await stat(realTarget);
+      return { ok: true, removed: false, presets: parsed.presets, mtimeMs: st.mtimeMs };
+    }
+    const nextSource = upsertPresetsInPanelSource(source, nextPresets);
+    const mtimeMs = await atomicWritePanelFile(realTarget, nextSource);
+    return { ok: true, removed: true, presets: nextPresets, mtimeMs };
+  });
+}
+
+async function statDirForPanelMeta(
+  dir: string,
+  scope: "workspace" | "global",
+  relativePrefix: string,
+  seen: Set<string>,
+): Promise<string[]> {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const panelNames = entries
+    .filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && isPanelFilename(entry.name))
+    .map((entry) => entry.name)
+    .sort((a, b) => a.localeCompare(b));
+
+  const stamps: string[] = [];
+  for (const filename of panelNames) {
+    const fullPath = path.resolve(dir, filename);
+    if (seen.has(fullPath)) continue;
+    try {
+      const st = await stat(fullPath);
+      if (!st.isFile() || st.size > MAX_PANEL_BYTES) continue;
+      seen.add(fullPath);
+      const relativePath = relativePrefix ? `${relativePrefix}/${filename}` : filename;
+      stamps.push(`${scope}:${fullPath}|${st.mtimeMs}|${st.size}|${relativePath}`);
+    } catch {
+      // Ignore transient stat errors
+    }
+  }
+  return stamps;
+}
+
+async function computeFastPanelsFingerprint(
+  workspaceDir: string,
+  configuredGlobalDir?: string,
+): Promise<string> {
+  const globalDir = resolveGlobalPanelsDir(configuredGlobalDir);
+  const home = os.homedir();
+  const displayPrefix = globalDir.startsWith(home)
+    ? `~${globalDir.slice(home.length)}`
+    : globalDir;
+
+  const projectSeen = new Set<string>();
+  const globalSeen = new Set<string>();
+
+  const projectStamps: string[] = [];
+  if (workspaceDir) {
+    const root = path.resolve(workspaceDir);
+    for (const item of [
+      { dir: root, prefix: "" },
+      { dir: path.join(root, ".paseo"), prefix: ".paseo" },
+      { dir: path.join(root, ".paseo", "panels"), prefix: ".paseo/panels" },
+    ]) {
+      projectStamps.push(
+        ...(await statDirForPanelMeta(item.dir, "workspace", item.prefix, projectSeen)),
+      );
+    }
+  }
+
+  const globalStamps: string[] = [];
+  globalStamps.push(
+    ...(await statDirForPanelMeta(globalDir, "global", displayPrefix, globalSeen)),
+  );
+  const defaultGlobal = path.join(home, ".paseo", "panels");
+  if (globalDir === defaultGlobal) {
+    globalStamps.push(
+      ...(await statDirForPanelMeta(path.join(home, ".paseo"), "global", "~/.paseo", globalSeen)),
+    );
+  }
+
+  return [...projectStamps, ...globalStamps].join("\n");
+}
+
 function fingerprintPanels(panels: PanelFileRecord[]): string {
   return panels
     .map((p) => `${p.id}|${p.mtimeMs}|${p.content.length}|${p.relativePath}`)
@@ -441,7 +645,8 @@ export function watchAllPanels(
   signal: AbortSignal,
 ): () => void {
   let closed = false;
-  let lastFingerprint = "";
+  let lastMetaFingerprint = "";
+  let lastContentFingerprint = "";
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   const watchers = new Map<string, FSWatcher>();
 
@@ -490,10 +695,21 @@ export function watchAllPanels(
     if (closed) return;
     syncWatchers();
     try {
-      const result = await discoverAllPanels(workspaceDir, getConfiguredGlobalDir());
+      const configuredGlobal = getConfiguredGlobalDir();
+      if (!force) {
+        // Fast stat-only check: avoid re-reading all .panel file contents while idle
+        const metaFp = await computeFastPanelsFingerprint(workspaceDir, configuredGlobal);
+        if (metaFp === lastMetaFingerprint) {
+          return;
+        }
+        lastMetaFingerprint = metaFp;
+      }
+
+      const result = await discoverAllPanels(workspaceDir, configuredGlobal);
+      lastMetaFingerprint = await computeFastPanelsFingerprint(workspaceDir, configuredGlobal);
       const fp = fingerprintPanels(result.panels);
-      if (force || fp !== lastFingerprint) {
-        lastFingerprint = fp;
+      if (force || fp !== lastContentFingerprint) {
+        lastContentFingerprint = fp;
         if (!closed) {
           onUpdate({
             panels: result.panels,
@@ -519,9 +735,10 @@ export function watchAllPanels(
   syncWatchers();
   void emitIfChanged(true);
 
+  // Lightweight stat-only fallback poll (fs.watch handles instant saves in 120ms)
   const pollTimer = setInterval(() => {
     void emitIfChanged(false);
-  }, 2500);
+  }, 10_000);
 
   const cleanup = () => {
     if (closed) return;

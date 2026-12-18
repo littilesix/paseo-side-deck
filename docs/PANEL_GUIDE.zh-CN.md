@@ -318,7 +318,66 @@ HTML 页面内可通过 `window.parent.postMessage` 与 SideDeck 运行时互通
 
 ---
 
-## 9. 语法校验与编写建议
+## 9. 本地存储与单文件配置预设（```` ```presets ````）
+
+SideDeck 提供「双层自动状态缓存 + 单文件命名预设」两套互补存储：
+
+1. **当下工作状态自动缓存（L1 + L2）**：
+   - **L1 客户端瞬时缓存**：通过 Paseo 跨端 `tab.state`（Web 端对应浏览器本地缓存、移动端对应原生本地存储）自动保存当前控件值与轻量输出（图片/媒体路径与短文本），刷新页面 0ms 瞬时恢复，不闪回默认 Tab。
+   - **L2 daemon 权威持久化**：服务端将工作区/会话状态、输出与数据源缓存持久化在 `plugin-data/side-deck/runtime-state.json`，桌面端、Web 端与移动端实时同步。
+2. **命名配置预设（单文件隐藏 ```` ```presets ```` 块，支持完整增删改）**：
+   - 预设直接保存在当前 `.panel` 文件的隐藏代码块 ```` ```presets ```` 中（与 ```` ```actions ```` 同级，**渲染时完全隐藏**，单文件即可随 Git 分享与版本控制）：
+
+````markdown
+```presets
+高清竖图:
+  desc: 适合封面与海报的高清 9:16 参数
+  values:
+    tab: gen
+    img_aspect: 9:16
+    img_quality: high
+夜间播报:
+  values:
+    vol: 30
+    quiet_mode: true
+```
+````
+
+   - 支持在侧栏顶部的 **书签图标（配置预设）** 弹窗中一键**保存当前配置（仅改动项 / 全部控件 / 自由勾选字段）、应用、用当前覆盖更新、重命名/修改字段、删除**，也支持通过虚拟 CLI（`sidedeck` 工具或 `/deck`）完整操作。
+   - 写回 `.panel` 时采用原子替换，**仅定点修改 ```` ```presets ```` 块**，正文、frontmatter、注释与 ```` ```actions ```` 保持逐字节无损；删除最后一个预设时自动清理空块。
+
+---
+
+## 10. 双向开放运行时：虚拟 CLI（`sidedeck` 工具 & `/deck` 斜杠命令）
+
+SideDeck 在 daemon 服务端维护运行时中枢（Runtime Hub）并持久化到本地 `plugin-data/side-deck/runtime-state.json`，桌面端、Web 端与移动端实时同步。默认 `runtime: workspace` 模式下，控件、标签页和输出预览（如图片/视频）在同工作区的不同聊天窗口间共享且不随切窗重置，同时 `{{agent.*}}`、`$PASEO_AGENT_*` 和 `send:`/`timeline:` 依然实时绑定当前聚焦会话；若某个面板希望每个会话独立一套控件与日志，只需在 frontmatter 加一行 `runtime: session`。会话内的 AI（自动按需获得 `sidedeck` 工具）与人在聊天框里输入的 `/deck ...` 共用同一套结构化虚拟 CLI：
+
+```text
+ls                                               列出当前项目与全局可用 .panel
+<panel> --help | inspect [panel]                 将面板结构化为 CLI 帮助（控件、数据源、输出槽、预设与动作）
+<panel> state                                    读取全部控件当前值与缓存数据
+<panel> set <k=v> [k2=v2 ...]                    实时修改控件值（侧栏 UI 立即同步）
+<panel> push <#id> <文本|图片路径|视频链接> [--append] [--focus|--no-focus]
+                                                 直接向 :::output #id 推入结果（媒体槽默认自动聚焦预览）
+<panel> clear <#id>                              清空指定输出区
+<panel> run <action> [--<key>=<val> ...] [--confirm]
+                                                 触发命名动作或行内按钮（支持临时覆盖控件参数）
+<panel> refresh [key1 key2 ...]                  按字段刷新 data: 数据源
+<panel> preset list                              列出 .panel 中已保存的配置预设
+<panel> preset load <名称>                       一键应用已保存的配置预设
+<panel> preset save <名称> [--all] [--desc "..."] [--keys k1,k2]
+                                                 将当前配置保存或更新到 .panel 的隐藏 presets 块
+<panel> preset rename <旧名称> <新名称>           重命名已保存的预设
+<panel> preset delete <名称>                     从 .panel 中删除指定预设
+<panel> focus                                    在侧栏切到并展示该面板
+```
+
+- **会话窗口实时同步**：AI 或 `/deck` 对面板执行变更时，聊天窗口底部会实时显示 SideDeck 状态条（运行中旋转提示、完成/失败摘要与一键「查看面板」按钮），并在会话时间线写入紧凑的 `sidedeck-entry` 卡片（长耗时命令支持原地从运行中更新到完成）。
+- **安全护栏**：在 `.panel` 中标了 `confirm` 的高风险动作，AI 默认无法静默执行，必须先向用户确认并显式携带 `--confirm`。
+
+---
+
+## 11. 语法校验与编写建议
 
 ### 一键校验 `.panel` 文件
 

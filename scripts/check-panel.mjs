@@ -115,6 +115,7 @@ for (const rawFile of files) {
       controls: stats.controls,
       buttons: stats.buttons,
       actions: Object.keys(parsed.actions).length,
+      presets: parsed.presets.length,
       outputs: stats.definedOutputs.size,
       media: stats.media,
       htmlFrames: stats.htmlFrames,
@@ -133,7 +134,7 @@ if (jsonMode) {
     if (r.summary) {
       const s = r.summary;
       console.log(
-        `  title=${r.meta?.title ?? "(none)"} data=${s.dataSources} state=${s.stateKeys} controls=${s.controls} buttons=${s.buttons} actions=${s.actions} outputs=${s.outputs} media=${s.media} html=${s.htmlFrames}`,
+        `  title=${r.meta?.title ?? "(none)"} data=${s.dataSources} state=${s.stateKeys} controls=${s.controls} buttons=${s.buttons} actions=${s.actions} presets=${s.presets} outputs=${s.outputs} media=${s.media} html=${s.htmlFrames}`,
       );
     }
     for (const err of r.errors) {

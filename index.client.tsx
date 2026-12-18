@@ -1,4 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { SideDeckChatFooter } from "./client/chat-footer-status";
 import { messages } from "./client/messages";
 import { runtimeStore } from "./client/runtime-store";
 import { SideDeckSettingsScreen } from "./client/settings-screen";
@@ -8,11 +9,22 @@ import {
   deckParamsSchema,
 } from "./client/sidedeck-panel";
 import { SideDeckTimelineCard } from "./client/timeline-card";
-import { sidedeckTimelineSchema } from "./shared/contracts";
+import {
+  execVirtualCliRpc,
+  mutateRuntimeRpc,
+  sidedeckTimelineSchema,
+} from "./shared/contracts";
 
 export default function contribute(client: PluginClientContext) {
-  const SideDeckPanel = createSideDeckPanelComponent(client.subscribe);
-  const SideDeckFilePanel = createSideDeckFilePanelComponent(client.subscribe);
+  // Mirror local frontend state/output mutations up to the daemon Runtime Hub
+  runtimeStore.setRemoteMutator((sessionKey, panelId, mutation) => {
+    void client
+      .rpc(mutateRuntimeRpc, { sessionKey, panelId, mutation })
+      .catch(() => {});
+  });
+
+  const SideDeckPanel = createSideDeckPanelComponent(client.subscribe, client.composers);
+  const SideDeckFilePanel = createSideDeckFilePanelComponent(client.subscribe, client.composers);
 
   // Explorer-only workspace deck (auto-discovers project + global *.panel files)
   const stopPanel = client.addWorkspacePanel({
@@ -50,6 +62,42 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
+  // Virtual CLI slash command (`/deck ...`) running against the exact same daemon runtime as the AI `sidedeck` tool
+  const stopSlash = client.addSlashCommand({
+    name: "deck",
+    context: "agent",
+    description: messages.message("slashDeckDescription"),
+    argumentHint: messages.message("slashDeckHint"),
+    async onSubmit({ args, agent, workspace, workspaceLayout, rpc }) {
+      const cmd = args.trim() || "help";
+      const res = await rpc(execVirtualCliRpc, {
+        workspaceDir: workspace.directory,
+        workspaceId: workspace.id,
+        sessionKey: `agent:${agent.id}`,
+        agentId: agent.id,
+        command: cmd,
+        actor: "slash",
+      });
+      if (res.focusRequested && res.panelPath) {
+        try {
+          workspaceLayout.open(
+            { panelId: "deck", params: { path: res.panelPath } },
+            { placement: { type: "explorer" }, intent: "reveal" },
+          );
+          workspaceLayout.explorer.show();
+        } catch {
+          // ignore layout error
+        }
+      }
+    },
+  });
+
+  // Live agent/panel operation status strip inside the chat window
+  const stopChatFooter = client.addChatFooterItem({
+    id: "sidedeck-activity",
+    Component: SideDeckChatFooter,
+  });
+
   const stopTimeline = client.addTimelineRenderer({
     kind: "sidedeck-entry",
     version: 1,
@@ -67,9 +115,12 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     stopSettings();
     stopTimeline();
+    stopChatFooter();
+    stopSlash();
     stopCommand();
     stopFilePanel();
     stopPanel();
+    runtimeStore.setRemoteMutator(null);
     runtimeStore.disposeAll();
   };
 }

@@ -82,6 +82,24 @@ export function SideDeckSettingsScreen({ theme }: PluginSurfaceProps) {
               void savePatch({ injectSystemPrompt: next });
             }}
           />
+          <SettingsSwitch
+            label={t("settingsAgentToolLabel")}
+            hint={t("settingsAgentToolHint")}
+            value={values.enableAgentTool}
+            disabled={saving}
+            onValueChange={(next) => {
+              void savePatch({ enableAgentTool: next });
+            }}
+          />
+          <SettingsSwitch
+            label={t("settingsSyncChatLabel")}
+            hint={t("settingsSyncChatHint")}
+            value={values.syncAgentActivityToChat}
+            disabled={saving}
+            onValueChange={(next) => {
+              void savePatch({ syncAgentActivityToChat: next });
+            }}
+          />
         </SettingsCard>
       </SettingsSection>
 

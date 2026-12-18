@@ -1,11 +1,18 @@
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  type AgentToolContext,
+  defineAgentTool,
+  type PluginServerContext,
+} from "@getpaseo/plugin/server";
+import { z } from "zod";
 import {
   createStarterPanel,
+  deletePanelPreset,
   discoverAllPanels,
   discoverProjectPanels,
   readPanelAsset,
   readPanelMedia,
   readSinglePanelFile,
+  savePanelPreset,
   watchAllPanels,
 } from "./server/discovery";
 import {
@@ -13,19 +20,28 @@ import {
   resolvePluginCheckerPath,
   resolvePluginGuidePath,
 } from "./server/guide";
+import { runtimeHub } from "./server/runtime-hub";
 import { runShellOnce, streamShellExecution } from "./server/shell";
+import { executeVirtualCli, type TimelineAppender } from "./server/virtual-cli";
 import {
   appendTimelineRpc,
   createStarterPanelRpc,
+  deletePanelPresetRpc,
+  dismissAgentActivityRpc,
+  execVirtualCliRpc,
   getPanelGuideRpc,
   listPanelsRpc,
+  mutateRuntimeRpc,
   readPanelAssetRpc,
   readPanelFileRpc,
   readPanelMediaRpc,
   runShellRpc,
+  savePanelPresetRpc,
   sidedeckSettings,
   streamShellSub,
+  watchAgentActivitySub,
   watchPanelsSub,
+  watchRuntimeSub,
 } from "./shared/contracts";
 import { buildSideDeckSystemPrompt } from "./shared/syntax-guide";
 
@@ -35,10 +51,74 @@ export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(sidedeckSettings);
   let cachedSettings = {
     injectSystemPrompt: true,
+    enableAgentTool: true,
+    syncAgentActivityToChat: true,
     globalPanelsDir: "",
     defaultTimeoutSec: 120,
     extraMediaDirs: "",
   };
+
+  const makeTimelineAppender = (paseo: AgentToolContext["paseo"]): TimelineAppender => ({
+    async appendTimeline(agentId, entryId, data) {
+      await paseo.agents.ref(agentId).timeline.append({
+        type: "plugin",
+        id: entryId,
+        kind: "sidedeck-entry",
+        version: 1,
+        data,
+      });
+    },
+  });
+
+  const sidedeckAgentTool = defineAgentTool({
+    name: "sidedeck",
+    title: "SideDeck Panel CLI",
+    description:
+      "Operate SideDeck (.panel) sidebar control decks bound to this session via a structured virtual CLI. " +
+      "Use proactively whenever the user refers to the sidebar/right panel/preview or asks to show a generated image/video/audio or change a control in plain language (do not ask the user for internal #ids). " +
+      'Commands: "ls", "<panel> --help", "<panel> state", "set <key_or_label>=<val> ...", ' +
+      '"push [#outputId] <text|image_path|video_url> [--append] [--focus|--no-focus]" (omitting #outputId auto-routes images/videos/audio to the matching media preview slot), ' +
+      '"clear #outputId", "run <action> [--flag=val ...] [--confirm]", "refresh [key...]", ' +
+      '"preset list|load|save|rename|delete ...", "focus". ' +
+      "Never pass --confirm unless the user has explicitly approved that action.",
+    input: z.object({
+      command: z
+        .string()
+        .min(1)
+        .describe(
+          'Virtual CLI command string, e.g. "ls", "studio --help", "studio set vol=80", "studio push #img-preview /path/to/out.png", or "studio run img-preview".',
+        ),
+    }),
+    async execute({ command }, { agent, paseo, signal }) {
+      const res = await executeVirtualCli({
+        command,
+        workspaceDir: agent.cwd,
+        workspaceId: agent.workspaceId,
+        sessionKey: `agent:${agent.id}`,
+        agentId: agent.id,
+        agentMeta: {
+          id: agent.id,
+          title: agent.title,
+          provider: agent.provider,
+          cwd: agent.cwd,
+          workspaceId: agent.workspaceId,
+          status: "running",
+        },
+        configuredGlobalDir: cachedSettings.globalPanelsDir,
+        defaultTimeoutMs: cachedSettings.defaultTimeoutSec * 1000,
+        actor: "agent",
+        syncToChat: cachedSettings.syncAgentActivityToChat,
+        hub: runtimeHub,
+        timeline: makeTimelineAppender(paseo),
+        signal,
+      });
+      return {
+        text: res.text,
+        structuredContent: res.structured,
+        isError: !res.ok,
+      };
+    },
+  });
 
   const applySettings = (
     next: Awaited<ReturnType<typeof settings.read>>,
@@ -103,6 +183,30 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
+  server.handle(
+    savePanelPresetRpc,
+    async ({ workspaceDir, panelPath, name, previousName, description, values }) => {
+      return savePanelPreset({
+        workspaceDir,
+        configuredGlobalDir: cachedSettings.globalPanelsDir,
+        panelPath,
+        name,
+        previousName,
+        description,
+        values,
+      });
+    },
+  );
+
+  server.handle(deletePanelPresetRpc, async ({ workspaceDir, panelPath, name }) => {
+    return deletePanelPreset({
+      workspaceDir,
+      configuredGlobalDir: cachedSettings.globalPanelsDir,
+      panelPath,
+      name,
+    });
+  });
+
   server.handle(getPanelGuideRpc, async ({ locale }) => {
     return readPluginGuide(locale);
   });
@@ -141,29 +245,104 @@ export default function contribute(server: PluginServerContext) {
     return { ok: true };
   });
 
-  // Conditionally inject concise SideDeck awareness ONLY when the project contains *.panel files
+  server.handle(watchRuntimeSub, ({ sessionKey }, { push, signal }) => {
+    return runtimeHub.watchSession(
+      sessionKey,
+      (payload) => {
+        void push(payload).catch(() => {});
+      },
+      signal,
+    );
+  });
+
+  server.handle(mutateRuntimeRpc, async ({ sessionKey, panelId, mutation }) => {
+    const revision = runtimeHub.applyMutation(sessionKey, panelId, mutation);
+    return { ok: true, revision };
+  });
+
+  server.handle(
+    execVirtualCliRpc,
+    async (
+      { workspaceDir, workspaceId, sessionKey, agentId, activePanelId, command, actor },
+      { paseo },
+    ) => {
+      const res = await executeVirtualCli({
+        command,
+        workspaceDir,
+        workspaceId: workspaceId ?? null,
+        sessionKey,
+        agentId: agentId ?? null,
+        agentMeta: agentId
+          ? {
+              id: agentId,
+              cwd: workspaceDir,
+              workspaceId: workspaceId ?? null,
+            }
+          : undefined,
+        activePanelId,
+        configuredGlobalDir: cachedSettings.globalPanelsDir,
+        defaultTimeoutMs: cachedSettings.defaultTimeoutSec * 1000,
+        actor,
+        syncToChat: cachedSettings.syncAgentActivityToChat,
+        hub: runtimeHub,
+        timeline: makeTimelineAppender(paseo),
+      });
+      return {
+        ok: res.ok,
+        text: res.text,
+        panelId: res.panelId,
+        panelPath: res.panelPath,
+        focusRequested: res.focusRequested,
+      };
+    },
+  );
+
+  server.handle(watchAgentActivitySub, ({ agentId }, { push, signal }) => {
+    return runtimeHub.watchAgentActivity(
+      agentId,
+      (payload) => {
+        void push(payload).catch(() => {});
+      },
+      signal,
+    );
+  });
+
+  server.handle(dismissAgentActivityRpc, async ({ agentId, activityId }) => {
+    runtimeHub.dismissAgentActivity(agentId, activityId);
+    return { ok: true };
+  });
+
+  // Conditionally inject concise SideDeck awareness & virtual CLI tool ONLY when the project contains *.panel files
   const stopHook = server.addHook("agent.open.before", async ({ request }) => {
-    if (!cachedSettings.injectSystemPrompt) return;
     if (request.background || request.purpose !== "interactive") return;
-    if (!request.capabilities.appendSystemPrompt) return;
     if (!request.cwd) return;
+
+    const wantPrompt =
+      cachedSettings.injectSystemPrompt && request.capabilities.appendSystemPrompt;
+    const wantTool = cachedSettings.enableAgentTool && request.capabilities.tools;
+    if (!wantPrompt && !wantTool) return;
 
     const projectPanels = await discoverProjectPanels(request.cwd);
     if (projectPanels.length === 0) return;
 
-    const guidePath = resolvePluginGuidePath();
-    const checkerPath = resolvePluginCheckerPath();
-    return {
-      ...request,
-      appendSystemPrompt: [
+    const next = { ...request };
+    if (wantPrompt) {
+      const guidePath = resolvePluginGuidePath();
+      const checkerPath = resolvePluginCheckerPath();
+      next.appendSystemPrompt = [
         ...(request.appendSystemPrompt ?? []),
-        buildSideDeckSystemPrompt(projectPanels, guidePath, checkerPath),
-      ],
-    };
+        buildSideDeckSystemPrompt(projectPanels, guidePath, checkerPath, wantTool),
+      ];
+    }
+    if (wantTool) {
+      next.tools = [...request.tools, sidedeckAgentTool];
+    }
+    return next;
   });
 
   return () => {
     stopHook();
     stopSettingsSub();
+    runtimeHub.dispose();
   };
 }

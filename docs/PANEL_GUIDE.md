@@ -240,7 +240,66 @@ Local `src:` paths must reside inside the panel directory, workspace directory, 
 
 ---
 
-## 9. Validation CLI
+## 9. Local Storage & Single-File Configuration Presets (```` ```presets ````)
+
+SideDeck combines two complementary storage layers:
+
+1. **Automatic Working-State Cache (L1 + L2)**:
+   - **L1 client instant cache**: Current control values and lightweight outputs (image/media paths and short text) are cached per panel in Paseo's cross-platform `tab.state` (Web local storage / native mobile storage) for 0ms restore on page refresh.
+   - **L2 daemon authoritative cache**: Live state, outputs, and `data:` snapshots are persisted on the daemon in `plugin-data/side-deck/runtime-state.json` and synchronized across desktop, web, and mobile clients.
+2. **Named Configuration Presets (Single-File Hidden ```` ```presets ```` Block)**:
+   - Saved inside the `.panel` file itself in a hidden fenced block ```` ```presets ```` (sibling to ```` ```actions ````, never rendered in the panel body, travels cleanly with Git):
+
+````markdown
+```presets
+HD Portrait:
+  desc: High-quality 9:16 cover render settings
+  values:
+    tab: gen
+    img_aspect: 9:16
+    img_quality: high
+Night Mode:
+  values:
+    vol: 30
+    quiet_mode: true
+```
+````
+
+   - Supports full **create, load/apply, overwrite, rename/edit fields, and delete** from both the header **Bookmark** button in the SideDeck UI and the virtual CLI (`preset list|load|save|rename|delete`).
+   - Editing presets patches **only** the ```` ```presets ```` block atomically in-place, preserving frontmatter, Markdown body, comments, and ```` ```actions ```` untouched. Deleting the last preset cleanly removes the empty ```` ```presets ```` block.
+
+---
+
+## 10. Bidirectional Virtual CLI (`sidedeck` Tool & `/deck` Slash Command)
+
+SideDeck keeps panel state and outputs in a daemon-side Runtime Hub synced live across desktop, web, and mobile clients and persisted to `plugin-data/side-deck/runtime-state.json`. By default (`runtime: workspace`), controls, tabs, and outputs persist across chat switches within the same workspace while `{{agent.*}}`, `$PASEO_AGENT_*`, and `send:`/`timeline:` dynamically target the focused session. Add `runtime: session` in YAML frontmatter when a panel needs isolated controls and outputs per chat session. Both the active AI session (via the `sidedeck` agent tool, injected automatically when a workspace contains `.panel` files) and users in the chat composer (via `/deck ...`) share the exact same structured virtual CLI:
+
+```text
+ls                                               List available .panel decks
+<panel> --help | inspect [panel]                 Show controls, data, outputs, presets, and actions
+<panel> state                                    Dump live control values and cached data
+<panel> set <k=v> [k2=v2 ...]                    Update controls in real time
+<panel> push <#id> <text|path|url> [--append] [--focus|--no-focus]
+                                                 Push text, markdown, image/video/audio to :::output #id
+<panel> clear <#id>                              Clear an output slot
+<panel> run <action> [--<key>=<val> ...] [--confirm]
+                                                 Run a named action or inline button
+<panel> refresh [key1 key2 ...]                  Re-run data: sources on the daemon
+<panel> preset list                              List saved presets in the .panel file
+<panel> preset load <name>                       Apply a saved preset to live controls
+<panel> preset save <name> [--all] [--desc "..."] [--keys k1,k2]
+                                                 Save or update a preset in the .panel file
+<panel> preset rename <old> <new>                Rename a saved preset in the .panel file
+<panel> preset delete <name>                     Delete a saved preset from the .panel file
+<panel> focus                                    Switch/open SideDeck to this panel
+```
+
+- **Live chat window sync**: Mutating operations update a live status strip in the chat footer (with a one-click **Open panel** button) and upsert a compact `sidedeck-entry` timeline card.
+- **Safety guard**: Actions with `confirm` reject silent agent execution until the user explicitly confirms and `--confirm` is passed.
+
+---
+
+## 11. Validation CLI
 
 Validate any `.panel` file using the bundled checker (shares the exact runtime parser; exits `0` on pass):
 

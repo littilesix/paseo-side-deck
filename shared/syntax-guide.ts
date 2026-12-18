@@ -4,6 +4,7 @@ export function buildSideDeckSystemPrompt(
   projectPanels: ReadonlyArray<Pick<PanelFileRecord, "name" | "relativePath" | "path">>,
   guidePath?: string | null,
   checkerPath?: string | null,
+  hasAgentTool = false,
 ): string {
   const fileList = projectPanels
     .map((p) => `- ${p.relativePath} (${p.path})`)
@@ -31,11 +32,16 @@ export function buildSideDeckSystemPrompt(
     ...docLines,
     "",
     "Quick syntax summary (see the guide above for complete syntax and examples):",
-    "- Optional YAML frontmatter (`---`): `title`, `icon` (Lucide name), `refresh` (e.g. `15s` or `manual`), `state:`, `data:` (`key: cmd`, `key: { sh: cmd, interval: 10s }`, or multiline `sh: |`; supports `{{...}}` interpolation and per-key `interval: manual`).",
+    "- Optional YAML frontmatter (`---`): `title`, `icon` (Lucide name), `refresh` (e.g. `15s` or `manual`), `runtime: workspace|session` (default `workspace`: shares panel controls/tabs/outputs across chat windows in the same workspace while `{{agent.*}}` & `send:` still target the focused session; set `runtime: session` for per-session isolated controls/outputs), `state:`, `data:` (`key: cmd`, `key: { sh: cmd, interval: 10s }`, or multiline `sh: |`; supports `{{...}}` interpolation and per-key `interval: manual`).",
     "- Runtime variables (read-only per active session): `{{agent.id|title|status|model|mode|thinking|cwd}}`, `{{workspace.name|dir|branch|status}}`, `{{activeFile}}`, `{{activeFileName}}`, `{{composer.prompt}}`, `{{cwd}}`, `{{state.<key>}}`, `{{data.<key>}}`, `{{lastOutput}}`, `{{lastExitCode}}`.",
     "- Shell commands receive `PASEO_AGENT_*`, `PASEO_CWD`, `PASEO_WORKSPACE_*`, `PASEO_ACTIVE_FILE`, and `SIDEDECK_<KEY>` (prefer `\"$PASEO_CWD/...\"` over raw template interpolation for paths; `sh:` preserves `\\n`/`\\t` verbatim and includes `/usr/sbin` + `/sbin` in PATH).",
     "- Buttons (multiple on one line -> horizontal row; optional `{primary|success|warning|danger, confirm}`): `[Label](sh: <cmd> [-> #out|state.k|timeline|insert|send|send(queue)|toast])`, `send:`/`send(queue):`/`send(interrupt):`, `insert:`/`draft:`, `agent:`, `timeline:`, `open:`, `set:`, `refresh: [k1, k2]`, `toast:`, or `[Label][actionId]` pointing to ```` ```actions ```` (multiline `|` auto-detects indentation).",
-    "- Blocks: `:::controls`, `:::metrics`, `:::if`/`:::elif`/`:::else`/`:::`, `:::section Title [collapsed]`, `:::card Title`, single-line `:::output #id [from=data.<key>] view=text|markdown|table|badge|html|image|video|audio|media [allow=\"https://...\"]`, single-line `:::image` / `:::video` / `:::audio` / `:::media` (`src=...`, supports local files & HTTPS URLs), and ```` ```html-frame [height=N] [allow=\"https://...\"] [connect=\"https://...\"] ````.",
+    "- Blocks: `:::controls`, `:::metrics`, `:::if`/`:::elif`/`:::else`/`:::`, `:::section Title [collapsed]`, `:::card Title`, single-line `:::output #id [from=data.<key>] view=text|markdown|table|badge|html|image|video|audio|media [allow=\"https://...\"]`, single-line `:::image` / `:::video` / `:::audio` / `:::media` (`src=...`, supports local files & HTTPS URLs), ```` ```html-frame [height=N] [allow=\"https://...\"] [connect=\"https://...\"] ````, and hidden single-file ```` ```presets ```` (non-rendered named state presets with full CRUD).",
+    ...(hasAgentTool
+      ? [
+          '- Live bidirectional control: You have the `sidedeck` virtual CLI tool bound to this session. When the user mentions the sidebar/panel/preview or asks to preview generated media, change a panel setting, or manage presets in plain language, proactively use `sidedeck` (never ask the user for internal tool names or `#id`s): `"<panel> --help"` to discover keys/slots/presets, `"set <key_or_label>=<val>"`, `"push [#slot] <path_or_text>"` (omitting `#slot` auto-routes images/videos/audio to the matching media slot), `"preset list|load|save|rename|delete ..."`, or `"run <action>"`.',
+        ]
+      : []),
     "- `.panel` files hot-reload automatically on save and only render in the SideDeck Explorer sidebar.",
   ].join("\n");
 }
