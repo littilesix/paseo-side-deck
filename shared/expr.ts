@@ -489,7 +489,10 @@ export function interpolateTemplate(
   options?: { unescapeNewlines?: boolean },
 ): string {
   const source = options?.unescapeNewlines ? unescapeInlineText(template) : template;
-  return source.replace(/\{\{([^{}]+)\}\}/g, (match, inner: string) => {
+  return source.replace(/(\\?)\{\{([^{}]+)\}\}/g, (match, esc: string, inner: string) => {
+    if (esc === "\\") {
+      return `{{${inner}}}`;
+    }
     const trimmed = inner.trim();
     if (
       trimmed.startsWith("badge:") ||
@@ -501,6 +504,89 @@ export function interpolateTemplate(
     const val = evaluateExpr(trimmed, ctx);
     return formatEvalValue(val);
   });
+}
+
+function interpolateMarkdownLine(line: string, ctx: RuntimeEvalContext): string {
+  // Split around inline code spans so doc examples like `` `{{badge: status}}` `` stay literal,
+  // while normal vars like `` `{{data.step_done}}` `` still interpolate and table cells evaluate widgets.
+  const parts = line.split(/(`+[^`]*`+)/g);
+  return parts
+    .map((part, idx) => {
+      if (idx % 2 === 1) {
+        return interpolateTemplate(part, ctx);
+      }
+      return part.replace(/(\\?)\{\{([^{}]+)\}\}/g, (_match, esc: string, inner: string) => {
+        if (esc === "\\") {
+          return `{{${inner}}}`;
+        }
+        const trimmed = inner.trim();
+        if (trimmed.startsWith("badge:")) {
+          const payload = trimmed.slice("badge:".length).trim();
+          const [exprPart] = payload.split("|").map((s) => s.trim());
+          const evaluated = formatEvalValue(evaluateExpr(exprPart, ctx)) || exprPart;
+          return evaluated ? `\`${evaluated}\`` : "-";
+        }
+        if (trimmed.startsWith("progress:")) {
+          const payload = trimmed.slice("progress:".length).trim();
+          const [valPart, maxPart] = payload.split("/").map((s) => s.trim());
+          const value = Number(evaluateExpr(valPart, ctx)) || 0;
+          const max = maxPart ? Number(evaluateExpr(maxPart, ctx)) || 100 : 100;
+          const pct = max > 0 ? Math.max(0, Math.min(100, Math.round((value / max) * 100))) : 0;
+          return `${pct}%`;
+        }
+        if (trimmed.startsWith("kv:")) {
+          const payload = trimmed.slice("kv:".length).trim();
+          const [labelPart, valPart] = payload.split("|").map((s) => s.trim());
+          const val = valPart ? formatEvalValue(evaluateExpr(valPart, ctx)) : "";
+          return `**${labelPart}**: ${val || "-"}`;
+        }
+        const val = evaluateExpr(trimmed, ctx);
+        return formatEvalValue(val);
+      });
+    })
+    .join("");
+}
+
+/**
+ * Markdown-aware template interpolation:
+ * - Preserves fenced code blocks (``` / ~~~) verbatim so code examples with `{{...}}` are never corrupted.
+ * - Supports `\{{...}}` escaping for literal double braces.
+ * - Evaluates inline `{{badge:...}}` / `{{progress:...}}` / `{{kv:...}}` cleanly when they appear inside
+ *   Markdown tables so tables stay intact instead of leaking raw template tokens.
+ */
+export function interpolateMarkdown(markdown: string, ctx: RuntimeEvalContext): string {
+  const lines = markdown.split("\n");
+  const out: string[] = [];
+  let activeFence: { ch: "`" | "~"; len: number } | null = null;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (activeFence) {
+      out.push(line);
+      if (
+        trimmed.length >= activeFence.len &&
+        [...trimmed].every((c) => c === activeFence!.ch)
+      ) {
+        activeFence = null;
+      }
+      continue;
+    }
+
+    const fenceMatch = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+    if (fenceMatch) {
+      const ch = fenceMatch[1][0] as "`" | "~";
+      const info = fenceMatch[2].trim();
+      if (!(ch === "`" && info.includes("`"))) {
+        activeFence = { ch, len: fenceMatch[1].length };
+        out.push(line);
+        continue;
+      }
+    }
+
+    out.push(interpolateMarkdownLine(line, ctx));
+  }
+
+  return out.join("\n");
 }
 
 export function buildRuntimeEnv(ctx: RuntimeEvalContext): Record<string, string> {

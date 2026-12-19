@@ -242,7 +242,7 @@ function collectPanelSchema(parsed: ParsedPanel): PanelSchemaSummary {
         for (const btn of node.buttons) {
           recordButton(btn);
         }
-      } else if (node.type === "section") {
+      } else if (node.type === "section" || node.type === "callout") {
         walk(node.nodes);
       } else if (node.type === "conditional") {
         for (const b of node.branches) {

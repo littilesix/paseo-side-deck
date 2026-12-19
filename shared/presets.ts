@@ -88,17 +88,23 @@ function findTopLevelPresetBlocks(lines: string[]): PresetBlockRange[] {
 
   while (i < lines.length) {
     const trimmed = lines[i].trim();
-    const fenceMatch = /^(`{3,})(.*)$/.exec(trimmed);
+    const fenceMatch = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
     if (!fenceMatch) {
       i += 1;
       continue;
     }
 
     const fence = fenceMatch[1];
+    const fenceChar = fence[0];
+    const fenceLen = fence.length;
     const infoLower = fenceMatch[2].trim().toLowerCase();
     const startLine = i;
     i += 1;
-    while (i < lines.length && !lines[i].trim().startsWith(fence)) {
+    while (i < lines.length) {
+      const closeTrim = lines[i].trim();
+      if (closeTrim.length >= fenceLen && [...closeTrim].every((ch) => ch === fenceChar)) {
+        break;
+      }
       i += 1;
     }
     const endLine = i < lines.length ? i : lines.length - 1;

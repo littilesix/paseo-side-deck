@@ -37,7 +37,7 @@ function collectStats(nodes, out) {
       out.htmlFrames += 1;
     } else if (node.type === "conditional") {
       for (const b of node.branches) collectStats(b.nodes, out);
-    } else if (node.type === "section") {
+    } else if (node.type === "section" || node.type === "callout") {
       collectStats(node.nodes, out);
     }
   }

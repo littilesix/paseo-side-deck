@@ -135,6 +135,15 @@ export type OutputViewMode =
   | "audio"
   | "media";
 
+export type CalloutKind =
+  | "note"
+  | "tip"
+  | "info"
+  | "warning"
+  | "danger"
+  | "caution"
+  | "important";
+
 export type PanelNode =
   | { type: "markdown"; content: string }
   | { type: "inline-rich"; line: string }
@@ -150,6 +159,12 @@ export type PanelNode =
       title: string;
       collapsed: boolean;
       variant: "section" | "card";
+      nodes: PanelNode[];
+    }
+  | {
+      type: "callout";
+      kind: CalloutKind;
+      title?: string;
       nodes: PanelNode[];
     }
   | {
@@ -726,7 +741,7 @@ function isButtonTone(v: string): v is ButtonTone {
  *   [Label](sh: ...) [Label2][ref]{primary, confirm}
  * Returns null if the line contains regular markdown text outside buttons.
  */
-function tryParseButtonRow(line: string): ButtonDef[] | null {
+function tryParseButtonRow(line: string, mdLinkRefs?: Set<string>): ButtonDef[] | null {
   const trimmed = line.trim();
   if (!trimmed.startsWith("[")) return null;
 
@@ -773,14 +788,21 @@ function tryParseButtonRow(line: string): ButtonDef[] | null {
     // Optional {modifiers}
     let tone: ButtonTone = "default";
     let confirm: string | undefined;
+    let hasModifiers = false;
     if (i < len && trimmed[i] === "{") {
       const closeBrace = findMatching(trimmed, i, "{", "}");
       if (closeBrace !== -1) {
         const mod = parseButtonModifiers(trimmed.slice(i + 1, closeBrace));
         tone = mod.tone;
         confirm = mod.confirm;
+        hasModifiers = true;
         i = closeBrace + 1;
       }
+    }
+
+    // Preserve standard Markdown reference links `[text][ref]` when `[ref]: url` is defined
+    if (actionRef && !hasModifiers && mdLinkRefs?.has(actionRef.toLowerCase())) {
+      return null;
     }
 
     buttons.push({ label, tone, confirm, actionRef, inlineAction });
@@ -1612,8 +1634,77 @@ function parsePresetsBlock(
   commitPreset();
 }
 
+function matchOpeningFence(trimmed: string): { fenceChar: "`" | "~"; fenceLen: number; info: string } | null {
+  const m = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+  if (!m) return null;
+  const fenceChar = m[1][0] as "`" | "~";
+  const fenceLen = m[1].length;
+  const info = m[2].trim();
+  // CommonMark: backtick info strings cannot contain backticks
+  if (fenceChar === "`" && info.includes("`")) return null;
+  return { fenceChar, fenceLen, info };
+}
+
+function isClosingFence(trimmed: string, fenceChar: "`" | "~", fenceLen: number): boolean {
+  if (trimmed.length < fenceLen) return false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] !== fenceChar) return false;
+  }
+  return true;
+}
+
+function looksLikeFrontmatter(lines: string[]): boolean {
+  let hasKeyValue = false;
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    // Indented lines belong to nested YAML mappings / block scalars
+    if (/^\s/.test(raw)) continue;
+    // Markdown headings, directives, or button rows are NOT YAML frontmatter
+    if (/^(?:::|\[|!\[|>|\* |- |\d+\.\s)/.test(trimmed)) return false;
+    if (/^[a-zA-Z0-9_-]+\s*:/.test(trimmed)) {
+      hasKeyValue = true;
+      continue;
+    }
+    return false;
+  }
+  return hasKeyValue;
+}
+
+function collectMarkdownLinkRefDefs(lines: string[]): Set<string> {
+  const refs = new Set<string>();
+  let activeFence: { fenceChar: "`" | "~"; fenceLen: number } | null = null;
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (activeFence) {
+      if (isClosingFence(trimmed, activeFence.fenceChar, activeFence.fenceLen)) {
+        activeFence = null;
+      }
+      continue;
+    }
+    const open = matchOpeningFence(trimmed);
+    if (open) {
+      activeFence = { fenceChar: open.fenceChar, fenceLen: open.fenceLen };
+      continue;
+    }
+    // Standard Markdown reference link definition: `[ref]: https://...` or `[ref]: <url>`
+    const refMatch = /^\s*\[([^\]]+)\]:\s*\S+/.exec(raw);
+    if (refMatch) {
+      refs.add(refMatch[1].trim().toLowerCase());
+    }
+  }
+  return refs;
+}
+
 function hasInlineWidget(line: string): boolean {
-  return /\{\{\s*(?:badge|progress|kv)\s*:/.test(line);
+  const trimmed = line.trim();
+  // Never shatter Markdown table rows (`| col1 | {{badge: ...}} |`) into inline-rich nodes
+  if (trimmed.startsWith("|") && trimmed.endsWith("|") && trimmed.indexOf("|", 1) !== trimmed.length - 1) {
+    return false;
+  }
+  // Ignore widgets inside inline code spans (`{{badge: ...}}`) or escaped (`\{{badge: ...}}`)
+  const withoutCode = line.replace(/`+[^`]*`+/g, "");
+  return /(?<!\\)\{\{\s*(?:badge|progress|kv)\s*:/.test(withoutCode);
 }
 
 export function parsePanelDocument(source: string): ParsedPanel {
@@ -1636,7 +1727,7 @@ export function parsePanelDocument(source: string): ParsedPanel {
         break;
       }
     }
-    if (endFrontmatter !== -1) {
+    if (endFrontmatter !== -1 && looksLikeFrontmatter(allLines.slice(1, endFrontmatter))) {
       parseFrontmatter(
         allLines.slice(1, endFrontmatter),
         meta,
@@ -1648,7 +1739,16 @@ export function parsePanelDocument(source: string): ParsedPanel {
   }
 
   const bodyLines = allLines.slice(startIdx);
-  const { nodes } = parseBlockLines(bodyLines, 0, actions, presets, initialState, diagnostics);
+  const mdLinkRefs = collectMarkdownLinkRefDefs(bodyLines);
+  const { nodes } = parseBlockLines(
+    bodyLines,
+    0,
+    actions,
+    presets,
+    initialState,
+    diagnostics,
+    mdLinkRefs,
+  );
 
   validateActionRefs(nodes, actions, diagnostics);
 
@@ -1679,7 +1779,7 @@ function validateActionRefs(
       for (const branch of node.branches) {
         validateActionRefs(branch.nodes, actions, diagnostics);
       }
-    } else if (node.type === "section") {
+    } else if (node.type === "section" || node.type === "callout") {
       validateActionRefs(node.nodes, actions, diagnostics);
     }
   }
@@ -1692,6 +1792,7 @@ function parseBlockLines(
   presets: PanelPresetDef[],
   initialState: ParsedPanel["initialState"],
   diagnostics: string[],
+  mdLinkRefs: Set<string>,
   stopTokens?: Set<string>,
 ): { nodes: PanelNode[]; nextIndex: number; stoppedBy?: string } {
   const nodes: PanelNode[] = [];
@@ -1726,18 +1827,17 @@ function parseBlockLines(
       }
     }
 
-    // Fenced code blocks (```actions, ```html-frame, or regular markdown code block)
-    const fenceMatch = /^(`{3,})(.*)$/.exec(trimmed);
-    if (fenceMatch) {
-      const fence = fenceMatch[1];
-      const info = fenceMatch[2].trim();
+    // Fenced code blocks (``` / ~~~ for actions, presets, html-frame, or regular markdown code blocks)
+    const openFence = matchOpeningFence(trimmed);
+    if (openFence) {
+      const { fenceChar, fenceLen, info } = openFence;
       const infoLower = info.toLowerCase();
 
       if (infoLower === "actions" || infoLower === "panel-actions") {
         flushMd();
         const blockLines: string[] = [];
         i += 1;
-        while (i < lines.length && !lines[i].trim().startsWith(fence)) {
+        while (i < lines.length && !isClosingFence(lines[i].trim(), fenceChar, fenceLen)) {
           blockLines.push(lines[i]);
           i += 1;
         }
@@ -1750,7 +1850,7 @@ function parseBlockLines(
         flushMd();
         const blockLines: string[] = [];
         i += 1;
-        while (i < lines.length && !lines[i].trim().startsWith(fence)) {
+        while (i < lines.length && !isClosingFence(lines[i].trim(), fenceChar, fenceLen)) {
           blockLines.push(lines[i]);
           i += 1;
         }
@@ -1766,7 +1866,7 @@ function parseBlockLines(
         const fenceConnect = parseDomainList(extractAttrValue(info, ["connect"]));
         const blockLines: string[] = [];
         i += 1;
-        while (i < lines.length && !lines[i].trim().startsWith(fence)) {
+        while (i < lines.length && !isClosingFence(lines[i].trim(), fenceChar, fenceLen)) {
           blockLines.push(lines[i]);
           i += 1;
         }
@@ -1785,12 +1885,12 @@ function parseBlockLines(
         continue;
       }
 
-      // Regular markdown fenced block: pass through verbatim!
+      // Regular markdown fenced block (``` or ~~~): pass through verbatim!
       mdBuffer.push(rawLine);
       i += 1;
       while (i < lines.length) {
         mdBuffer.push(lines[i]);
-        if (lines[i].trim().startsWith(fence)) {
+        if (isClosingFence(lines[i].trim(), fenceChar, fenceLen)) {
           i += 1;
           break;
         }
@@ -1894,6 +1994,7 @@ function parseBlockLines(
           presets,
           initialState,
           diagnostics,
+          mdLinkRefs,
           new Set([":::", ":::else", ":::elif"]),
         );
         branches.push({ condition, nodes: res.nodes });
@@ -1926,9 +2027,11 @@ function parseBlockLines(
       const variant = secMatch[1].toLowerCase() as "section" | "card";
       let titleRest = secMatch[2].trim();
       let collapsed = false;
-      if (/\[collapsed\]$/i.test(titleRest)) {
+      if (/(?:\[collapsed\]|\(collapsed\)|\s+collapsed)$/i.test(titleRest)) {
         collapsed = true;
-        titleRest = titleRest.replace(/\[collapsed\]$/i, "").trim();
+        titleRest = titleRest
+          .replace(/(?:\s*\[collapsed\]|\s*\(collapsed\)|\s+collapsed)$/i, "")
+          .trim();
       }
       const res = parseBlockLines(
         lines,
@@ -1937,6 +2040,7 @@ function parseBlockLines(
         presets,
         initialState,
         diagnostics,
+        mdLinkRefs,
         new Set([":::"]),
       );
       if (res.stoppedBy !== ":::") {
@@ -1953,6 +2057,37 @@ function parseBlockLines(
       continue;
     }
 
+    // Common Markdown-it / VitePress callout containers: :::note / :::tip / :::info / :::warning / :::danger / :::caution / :::important
+    const calloutMatch = /^:::(note|tip|info|warning|danger|caution|important)(?:\s+(.*))?$/i.exec(
+      trimmed,
+    );
+    if (calloutMatch) {
+      flushMd();
+      const kind = calloutMatch[1].toLowerCase() as CalloutKind;
+      const customTitle = calloutMatch[2]?.trim() || undefined;
+      const res = parseBlockLines(
+        lines,
+        i + 1,
+        actions,
+        presets,
+        initialState,
+        diagnostics,
+        mdLinkRefs,
+        new Set([":::"]),
+      );
+      if (res.stoppedBy !== ":::") {
+        diagnostics.push(`Unclosed :::${kind} block`);
+      }
+      nodes.push({
+        type: "callout",
+        kind,
+        title: customTitle,
+        nodes: res.nodes,
+      });
+      i = res.nextIndex;
+      continue;
+    }
+
     // Stray top-level ::: closing marker
     if (!stopTokens && trimmed === ":::") {
       diagnostics.push("Unexpected stray ':::' closing marker");
@@ -1961,7 +2096,7 @@ function parseBlockLines(
     }
 
     // Inline button row
-    const btnRow = tryParseButtonRow(rawLine);
+    const btnRow = tryParseButtonRow(rawLine, mdLinkRefs);
     if (btnRow) {
       flushMd();
       nodes.push({ type: "button-row", buttons: btnRow });

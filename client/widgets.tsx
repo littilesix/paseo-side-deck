@@ -3,6 +3,7 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 type PluginTheme = PluginSurfaceProps["theme"];
 import {
   copyText,
+  ExternalLink,
   HtmlFrame,
   type HtmlFrameCsp,
   type HtmlFrameHandle,
@@ -41,6 +42,7 @@ import {
   evaluateExpr,
   evaluateTruthy,
   formatEvalValue,
+  interpolateMarkdown,
   interpolateTemplate,
   resolvePath,
   type RuntimeEvalContext,
@@ -49,6 +51,7 @@ import type {
   ActionStep,
   ButtonDef,
   ButtonTone,
+  CalloutKind,
   ControlDef,
   ControlOption,
   MetricDef,
@@ -235,29 +238,126 @@ function ProgressPill({
   );
 }
 
+interface InlineMdSpan {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  strike?: boolean;
+  code?: boolean;
+}
+
+function parseInlineMarkdownSpans(raw: string): InlineMdSpan[] {
+  const spans: InlineMdSpan[] = [];
+  // Matches `code`, ***bold+italic***, **bold**, __bold__, ~~strike~~, *italic*, or standalone _italic_
+  const mdRegex =
+    /`([^`\n]+)`|\*\*\*([^*]+)\*\*\*|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*\n]+)\*|(?<![A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_])/g;
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = mdRegex.exec(raw)) !== null) {
+    if (m.index > lastIdx) {
+      spans.push({ text: raw.slice(lastIdx, m.index) });
+    }
+    if (m[1] !== undefined) {
+      spans.push({ text: m[1], code: true });
+    } else if (m[2] !== undefined) {
+      spans.push({ text: m[2], bold: true, italic: true });
+    } else if (m[3] !== undefined) {
+      spans.push({ text: m[3], bold: true });
+    } else if (m[4] !== undefined) {
+      spans.push({ text: m[4], bold: true });
+    } else if (m[5] !== undefined) {
+      spans.push({ text: m[5], strike: true });
+    } else if (m[6] !== undefined) {
+      spans.push({ text: m[6], italic: true });
+    } else if (m[7] !== undefined) {
+      spans.push({ text: m[7], italic: true });
+    }
+    lastIdx = m.index + m[0].length;
+  }
+  if (lastIdx < raw.length) {
+    spans.push({ text: raw.slice(lastIdx) });
+  }
+  return spans;
+}
+
 function InlineRichLine({ line, env }: { line: string; env: WidgetRenderEnv }) {
   const { theme, ctx } = env;
-  const baseSize = theme.fontSize?.sm ?? 12;
+  const smSize = theme.fontSize?.sm ?? 12;
+  const baseFont = theme.fontSize?.base ?? 13;
+
+  // Support block prefixes on inline-rich lines: blockquote, task list, bullet/ordered list, headings
+  let workingLine = line;
+  let isBlockquote = false;
+  let taskState: "checked" | "unchecked" | null = null;
+  let listMarker: string | null = null;
+  let headingLevel = 0;
+
+  if (/^\s*>\s?/.test(workingLine)) {
+    isBlockquote = true;
+    workingLine = workingLine.replace(/^\s*>\s?/, "");
+  }
+
+  const taskMatch = /^\s*[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(workingLine);
+  if (taskMatch) {
+    taskState = taskMatch[1].toLowerCase() === "x" ? "checked" : "unchecked";
+    workingLine = taskMatch[2];
+  } else {
+    const bulletMatch = /^\s*[-*+]\s+(.*)$/.exec(workingLine);
+    const orderedMatch = /^\s*(\d+[.)])\s+(.*)$/.exec(workingLine);
+    if (bulletMatch) {
+      listMarker = "•";
+      workingLine = bulletMatch[1];
+    } else if (orderedMatch) {
+      listMarker = orderedMatch[1];
+      workingLine = orderedMatch[2];
+    }
+  }
+
+  const headingMatch = /^\s*(#{1,6})\s+(.*)$/.exec(workingLine);
+  if (headingMatch) {
+    headingLevel = headingMatch[1].length;
+    workingLine = headingMatch[2];
+  }
+
+  const baseSize =
+    headingLevel === 1
+      ? (theme.fontSize?.xl ?? 17)
+      : headingLevel === 2
+        ? (theme.fontSize?.lg ?? 15)
+        : headingLevel === 3
+          ? baseFont + 1
+          : headingLevel >= 4
+            ? baseFont
+            : smSize;
+  const defaultWeight = headingLevel > 0 ? ("600" as const) : ("400" as const);
 
   const segments: Array<
     | { kind: "text"; text: string }
     | { kind: "code"; text: string }
+    | { kind: "link"; label: string; href: string }
     | { kind: "badge"; label: string; tone?: string }
     | { kind: "progress"; value: number; max: number }
     | { kind: "kv"; label: string; value: string }
   > = [];
 
-  const widgetRegex = /\{\{\s*(badge|progress|kv)\s*:\s*([^{}]+)\}\}|`([^`]+)`/g;
+  const widgetRegex =
+    /(?<!\\)\{\{\s*(badge|progress|kv)\s*:\s*([^{}]+)\}\}|`([^`]+)`|\[([^\]]+)\]\(((?:https?:\/\/|mailto:)[^)\s]+)\)/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
 
-  while ((match = widgetRegex.exec(line)) !== null) {
+  while ((match = widgetRegex.exec(workingLine)) !== null) {
     if (match.index > lastIdx) {
-      const rawText = interpolateTemplate(line.slice(lastIdx, match.index), ctx);
+      const rawText = interpolateTemplate(workingLine.slice(lastIdx, match.index), ctx).trim();
       if (rawText) segments.push({ kind: "text", text: rawText });
     }
     if (match[3] !== undefined) {
       segments.push({ kind: "code", text: interpolateTemplate(match[3], ctx) });
+    } else if (match[4] !== undefined && match[5] !== undefined) {
+      segments.push({
+        kind: "link",
+        label: interpolateTemplate(match[4], ctx),
+        href: interpolateTemplate(match[5], ctx),
+      });
     } else {
       const kind = match[1];
       const payload = match[2].trim();
@@ -279,20 +379,40 @@ function InlineRichLine({ line, env }: { line: string; env: WidgetRenderEnv }) {
     lastIdx = match.index + match[0].length;
   }
 
-  if (lastIdx < line.length) {
-    const tail = interpolateTemplate(line.slice(lastIdx), ctx);
+  if (lastIdx < workingLine.length) {
+    const tail = interpolateTemplate(workingLine.slice(lastIdx), ctx).trim();
     if (tail) segments.push({ kind: "text", text: tail });
   }
 
-  return (
+  const row = (
     <View
       style={{
         flexDirection: "row",
         flexWrap: "wrap",
         alignItems: "center",
         gap: 6,
+        marginTop: headingLevel > 0 ? 4 : 0,
+        paddingLeft: listMarker || taskState ? 4 : 0,
       }}
     >
+      {taskState ? (
+        <Icon
+          name={taskState === "checked" ? "CheckSquare" : "Square"}
+          size={13}
+          color={taskState === "checked" ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
+        />
+      ) : listMarker ? (
+        <Text
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: baseSize,
+            fontWeight: "600",
+          }}
+        >
+          {listMarker}
+        </Text>
+      ) : null}
+
       {segments.map((seg, idx) => {
         if (seg.kind === "badge") {
           return <ToneBadge key={idx} label={seg.label} tone={seg.tone} theme={theme} />;
@@ -348,14 +468,68 @@ function InlineRichLine({ line, env }: { line: string; env: WidgetRenderEnv }) {
             </View>
           );
         }
+        if (seg.kind === "link") {
+          return (
+            <ExternalLink key={idx} href={seg.href}>
+              <Text
+                style={{
+                  color: theme.colors.accent,
+                  fontSize: baseSize,
+                  textDecorationLine: "underline",
+                }}
+              >
+                {seg.label}
+              </Text>
+            </ExternalLink>
+          );
+        }
+        const mdSpans = parseInlineMarkdownSpans(seg.text);
         return (
-          <Text key={idx} style={{ color: theme.colors.foreground, fontSize: baseSize }}>
-            {seg.text}
+          <Text
+            key={idx}
+            style={{
+              color: isBlockquote ? theme.colors.foregroundMuted : theme.colors.foreground,
+              fontSize: baseSize,
+              fontWeight: defaultWeight,
+              textDecorationLine: taskState === "checked" ? "line-through" : "none",
+            }}
+          >
+            {mdSpans.map((sp, sIdx) => (
+              <Text
+                key={sIdx}
+                style={{
+                  fontWeight: sp.bold ? "700" : defaultWeight,
+                  fontStyle: sp.italic ? "italic" : "normal",
+                  fontFamily: sp.code ? MONO_FONT : undefined,
+                  textDecorationLine:
+                    sp.strike || taskState === "checked" ? "line-through" : "none",
+                }}
+              >
+                {sp.text}
+              </Text>
+            ))}
           </Text>
         );
       })}
     </View>
   );
+
+  if (isBlockquote) {
+    return (
+      <View
+        style={{
+          borderLeftWidth: 3,
+          borderLeftColor: theme.colors.border,
+          paddingLeft: 10,
+          paddingVertical: 2,
+        }}
+      >
+        {row}
+      </View>
+    );
+  }
+
+  return row;
 }
 
 function buttonPalette(tone: ButtonTone, colors: PluginTheme["colors"]) {
@@ -452,18 +626,28 @@ function MetricsBlock({ items, env }: { items: MetricDef[]; env: WidgetRenderEnv
   return (
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
       {items.map((item, idx) => {
-        const badgeMatch = /^\{\{\s*badge\s*:\s*([^{}]+)\}\}$/.exec(item.value.trim());
+        const trimmedVal = item.value.trim();
+        const badgeMatch = /^\{\{\s*badge\s*:\s*([^{}]+)\}\}$/.exec(trimmedVal);
+        const progressMatch = /^\{\{\s*progress\s*:\s*([^{}]+)\}\}$/.exec(trimmedVal);
         let badgeLabel = "";
         let badgeTone: string | undefined;
+        let progressVal = 0;
+        let progressMax = 100;
         let plainValue = "";
 
         if (badgeMatch) {
           const [exprPart, tonePart] = badgeMatch[1].split("|").map((s) => s.trim());
           badgeLabel = formatEvalValue(evaluateExpr(exprPart, ctx)) || exprPart;
           badgeTone = tonePart;
+        } else if (progressMatch) {
+          const [valPart, maxPart] = progressMatch[1].split("/").map((s) => s.trim());
+          progressVal = Number(evaluateExpr(valPart, ctx)) || 0;
+          progressMax = maxPart ? Number(evaluateExpr(maxPart, ctx)) || 100 : 100;
         } else {
           plainValue = interpolateTemplate(item.value, ctx).trim();
         }
+
+        const valueSpans = !badgeMatch && !progressMatch ? parseInlineMarkdownSpans(plainValue || "-") : [];
 
         return (
           <View
@@ -492,6 +676,8 @@ function MetricsBlock({ items, env }: { items: MetricDef[]; env: WidgetRenderEnv
             </Text>
             {badgeMatch ? (
               <ToneBadge label={badgeLabel} tone={badgeTone} theme={theme} />
+            ) : progressMatch ? (
+              <ProgressPill value={progressVal} max={progressMax} theme={theme} />
             ) : (
               <Text
                 style={{
@@ -501,7 +687,19 @@ function MetricsBlock({ items, env }: { items: MetricDef[]; env: WidgetRenderEnv
                 }}
                 numberOfLines={1}
               >
-                {plainValue || "-"}
+                {valueSpans.map((sp, sIdx) => (
+                  <Text
+                    key={sIdx}
+                    style={{
+                      fontWeight: sp.bold ? "700" : "600",
+                      fontStyle: sp.italic ? "italic" : "normal",
+                      fontFamily: sp.code ? MONO_FONT : undefined,
+                      textDecorationLine: sp.strike ? "line-through" : "none",
+                    }}
+                  >
+                    {sp.text}
+                  </Text>
+                ))}
               </Text>
             )}
           </View>
@@ -1188,8 +1386,9 @@ function parseSimpleTable(text: string): { headers: string[]; rows: string[][] }
     .filter(Boolean);
   if (lines.length < 2) return null;
 
-  const splitter = lines[0].includes("\t")
-    ? /\t+/
+  const isTab = lines[0].includes("\t");
+  const splitter = isTab
+    ? /\t/
     : lines[0].includes("|")
       ? /\s*\|\s*/
       : /\s{2,}/;
@@ -1206,6 +1405,75 @@ function parseSimpleTable(text: string): { headers: string[]; rows: string[][] }
   const dataLines = lines.slice(1).filter((l) => !/^[-|:\s]+$/.test(l));
   const rows = dataLines.map(splitRow);
   return { headers, rows };
+}
+
+function estimateCellWidthPx(text: string): number {
+  let px = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (
+      code >= 0x1100 &&
+      (code <= 0x115f ||
+        code === 0x2329 ||
+        code === 0x232a ||
+        (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) ||
+        (code >= 0xac00 && code <= 0xd7a3) ||
+        (code >= 0xf900 && code <= 0xfaff) ||
+        (code >= 0xfe10 && code <= 0xfe19) ||
+        (code >= 0xfe30 && code <= 0xfe6f) ||
+        (code >= 0xff00 && code <= 0xff60) ||
+        (code >= 0xffe0 && code <= 0xffe6) ||
+        code >= 0x1f300)
+    ) {
+      px += 12.2;
+    } else if ("ilI1.,:;|!'` ".includes(ch)) {
+      px += 5.2;
+    } else {
+      px += 7.2;
+    }
+  }
+  return px;
+}
+
+function computeTableLayout(headers: string[], rows: string[][]): {
+  colWidths: number[];
+  rightAlign: boolean[];
+  totalWidth: number;
+} {
+  const sampleRows = rows.slice(0, 60);
+  const colWidths: number[] = [];
+  const rightAlign: boolean[] = [];
+
+  for (let c = 0; c < headers.length; c += 1) {
+    let maxPx = estimateCellWidthPx(headers[c] ?? "") * 1.08;
+    let nonEmpty = 0;
+    let numericLike = 0;
+
+    for (const row of sampleRows) {
+      const cell = row[c] ?? "";
+      const cellPx = estimateCellWidthPx(cell);
+      if (cellPx > maxPx) maxPx = cellPx;
+
+      const trimmed = cell.trim();
+      if (trimmed && trimmed !== "-" && trimmed !== "—" && trimmed !== "–" && trimmed !== "N/A") {
+        nonEmpty += 1;
+        if (
+          /^[+-]?\d+(?:[.,/]\d+)?(?:%|\s*(?:B|KB|MB|GB|TB|Ki|Mi|Gi|Ti|ms|s|m|h|fps))?$/i.test(
+            trimmed,
+          )
+        ) {
+          numericLike += 1;
+        }
+      }
+    }
+
+    const maxCap = c === 0 ? 240 : 190;
+    colWidths.push(Math.max(54, Math.min(maxCap, Math.ceil(maxPx + 20))));
+    rightAlign.push(nonEmpty > 0 && numericLike === nonEmpty);
+  }
+
+  const totalWidth = colWidths.reduce((sum, w) => sum + w, 0);
+  return { colWidths, rightAlign, totalWidth };
 }
 
 function OutputBlock({
@@ -1242,6 +1510,10 @@ function OutputBlock({
   const tableData = useMemo(
     () => (view === "table" && text ? parseSimpleTable(text) : null),
     [text, view],
+  );
+  const tableLayout = useMemo(
+    () => (tableData ? computeTableLayout(tableData.headers, tableData.rows) : null),
+    [tableData],
   );
   const isMediaView =
     view === "image" || view === "video" || view === "audio" || view === "media";
@@ -1300,7 +1572,20 @@ function OutputBlock({
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
           {running ? (
-            <ActivityIndicator size="small" color={theme.colors.accent} />
+            <View
+              style={{
+                width: 14,
+                height: 14,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <ActivityIndicator
+                size="small"
+                color={theme.colors.accent}
+                style={{ transform: [{ scale: 0.7 }] }}
+              />
+            </View>
           ) : (
             <Icon name={headerIcon} size={13} color={theme.colors.foregroundMuted} />
           )}
@@ -1467,48 +1752,86 @@ function OutputBlock({
               ))}
             </View>
           )
-        ) : view === "table" && tableData ? (
-          <ScrollView horizontal style={{ maxHeight: maxHeight ?? 260 }}>
-            <View style={{ gap: 4 }}>
+        ) : view === "table" && tableData && tableLayout ? (
+          <ScrollView horizontal showsHorizontalScrollIndicator>
+            <View style={{ minWidth: tableLayout.totalWidth }}>
               <View
                 style={{
                   flexDirection: "row",
-                  gap: 10,
+                  backgroundColor: theme.colors.surface1,
                   borderBottomWidth: 1,
                   borderBottomColor: theme.colors.border,
-                  paddingBottom: 4,
+                  borderTopLeftRadius: 5,
+                  borderTopRightRadius: 5,
                 }}
               >
                 {tableData.headers.map((h, i) => (
-                  <Text
+                  <View
                     key={i}
                     style={{
-                      color: theme.colors.foregroundMuted,
-                      fontSize: 11,
-                      fontWeight: "600",
-                      minWidth: 72,
+                      width: tableLayout.colWidths[i],
+                      flexShrink: 0,
+                      flexGrow: 0,
+                      paddingHorizontal: 8,
+                      paddingVertical: 6,
                     }}
                   >
-                    {h}
-                  </Text>
-                ))}
-              </View>
-              {tableData.rows.slice(0, 60).map((row, rIdx) => (
-                <View key={rIdx} style={{ flexDirection: "row", gap: 10 }}>
-                  {tableData.headers.map((_, cIdx) => (
                     <Text
-                      key={cIdx}
                       style={{
-                        color: theme.colors.foreground,
+                        color: theme.colors.foregroundMuted,
                         fontSize: 11,
-                        minWidth: 72,
+                        fontWeight: "600",
+                        textAlign: tableLayout.rightAlign[i] ? "right" : "left",
                       }}
                     >
-                      {row[cIdx] ?? ""}
+                      {h}
                     </Text>
-                  ))}
-                </View>
-              ))}
+                  </View>
+                ))}
+              </View>
+              <ScrollView
+                style={{ maxHeight: maxHeight ?? 260 }}
+                nestedScrollEnabled
+              >
+                {tableData.rows.slice(0, 80).map((row, rIdx) => (
+                  <View
+                    key={rIdx}
+                    style={{
+                      flexDirection: "row",
+                      backgroundColor:
+                        rIdx % 2 === 1 ? `${theme.colors.surface1}66` : "transparent",
+                      borderBottomWidth: rIdx < Math.min(tableData.rows.length, 80) - 1 ? 1 : 0,
+                      borderBottomColor: `${theme.colors.border}55`,
+                    }}
+                  >
+                    {tableData.headers.map((_, cIdx) => (
+                      <View
+                        key={cIdx}
+                        style={{
+                          width: tableLayout.colWidths[cIdx],
+                          flexShrink: 0,
+                          flexGrow: 0,
+                          paddingHorizontal: 8,
+                          paddingVertical: 5,
+                        }}
+                      >
+                        <Text
+                          selectable
+                          style={{
+                            color: theme.colors.foreground,
+                            fontSize: 11,
+                            lineHeight: 16,
+                            fontVariant: ["tabular-nums"],
+                            textAlign: tableLayout.rightAlign[cIdx] ? "right" : "left",
+                          }}
+                        >
+                          {row[cIdx] ?? ""}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ))}
+              </ScrollView>
             </View>
           </ScrollView>
         ) : (
@@ -2492,6 +2815,64 @@ function HtmlFrameWidget({
   );
 }
 
+function CalloutBlock({
+  kind,
+  title,
+  nodes,
+  pathKey,
+  env,
+}: {
+  kind: CalloutKind;
+  title?: string;
+  nodes: PanelNode[];
+  pathKey: string;
+  env: WidgetRenderEnv;
+}) {
+  const { theme, ctx } = env;
+  const smSize = theme.fontSize?.sm ?? 12;
+  const config: Record<CalloutKind, { icon: string; color: string; defaultTitle: string }> = {
+    note: { icon: "Info", color: theme.colors.accent, defaultTitle: "Note" },
+    info: { icon: "Info", color: theme.colors.accent, defaultTitle: "Info" },
+    tip: { icon: "Lightbulb", color: theme.colors.statusSuccess, defaultTitle: "Tip" },
+    important: { icon: "Sparkles", color: theme.colors.accent, defaultTitle: "Important" },
+    warning: { icon: "AlertTriangle", color: theme.colors.statusWarning, defaultTitle: "Warning" },
+    caution: { icon: "AlertTriangle", color: theme.colors.statusDanger, defaultTitle: "Caution" },
+    danger: { icon: "Flame", color: theme.colors.statusDanger, defaultTitle: "Danger" },
+  };
+  const cfg = config[kind];
+  const displayTitle = title ? interpolateTemplate(title, ctx) : cfg.defaultTitle;
+
+  return (
+    <View
+      style={{
+        borderLeftWidth: 3,
+        borderLeftColor: cfg.color,
+        borderWidth: 1,
+        borderColor: `${cfg.color}44`,
+        backgroundColor: `${cfg.color}12`,
+        borderRadius: 8,
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+        gap: 6,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <Icon name={cfg.icon} size={13} color={cfg.color} />
+        <Text
+          style={{
+            color: cfg.color,
+            fontSize: smSize,
+            fontWeight: "600",
+          }}
+        >
+          {displayTitle}
+        </Text>
+      </View>
+      <PanelNodeList nodes={nodes} prefix={pathKey} env={env} />
+    </View>
+  );
+}
+
 export function PanelNodeList({
   nodes,
   prefix,
@@ -2507,7 +2888,7 @@ export function PanelNodeList({
         const key = `${prefix}:${idx}:${node.type}`;
         switch (node.type) {
           case "markdown": {
-            const rendered = interpolateTemplate(node.content, env.ctx);
+            const rendered = interpolateMarkdown(node.content, env.ctx);
             if (!rendered.trim()) return null;
             return (
               <View key={key}>
@@ -2530,6 +2911,17 @@ export function PanelNodeList({
                 title={node.title}
                 defaultCollapsed={node.collapsed}
                 variant={node.variant}
+                nodes={node.nodes}
+                pathKey={key}
+                env={env}
+              />
+            );
+          case "callout":
+            return (
+              <CalloutBlock
+                key={key}
+                kind={node.kind}
+                title={node.title}
                 nodes={node.nodes}
                 pathKey={key}
                 env={env}

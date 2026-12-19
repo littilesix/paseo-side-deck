@@ -103,7 +103,7 @@ Used in `{{...}}`, `:::if`, `:::elif`, `when(...)`, and action `- when:`:
   :::
   ```
 - **Conditionals**: `:::if <expr>` / `:::elif <expr>` / `:::else` / `:::`
-- **Sections & cards**: `:::section Title [collapsed]` ... `:::` and `:::card Title` ... `:::`
+- **Sections, cards & callouts**: `:::section Title [collapsed]` ... `:::`, `:::card Title` ... `:::`, and Markdown-it/VitePress callouts (`:::note` / `:::tip` / `:::info` / `:::warning` / `:::danger` / `:::caution` / `:::important [Title]` ... `:::`). Fenced code blocks (` ``` ` or `~~~`) preserve `{{...}}` verbatim; escape literal braces in prose with `\{{...}}`.
 
 ---
 
