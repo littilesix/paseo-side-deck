@@ -146,7 +146,23 @@ const en = {
   settingsAgentSection: "Session integration",
   settingsInjectLabel: "Auto-inform sessions when project has .panel files",
   settingsInjectHint:
-    "Appends a concise syntax index and guide path via appendSystemPrompt only when *.panel files exist in the workspace. Zero injection otherwise.",
+    "Appends a concise syntax index and guide path via appendSystemPrompt when *.panel files exist in the workspace.",
+  settingsColdStartLabel: "Cold-start sidebar panel hint in workspaces without .panel files",
+  settingsColdStartHint:
+    "Adds a tiny (~80-token) semantic routing hint so sessions immediately know to write a `.panel` file when you ask for a sidebar monitor, dashboard, or control panel in plain language (no extra tools attached).",
+  settingsSkillLabel: "Global Agent Skill (~/.agents/skills/sidedeck)",
+  settingsSkillHintInstalled:
+    "Installed and synced to this plugin path. Agents (pi, codex, claude, agy) discover SideDeck automatically even outside Paseo.",
+  settingsSkillHintOutdated:
+    "Installed skill points to an older plugin path or version. Click Update to refresh it.",
+  settingsSkillHintMissing:
+    "Optional: install a reusable SKILL.md into ~/.agents/skills/sidedeck so coding agents discover SideDeck via native skill routing.",
+  settingsSkillInstall: "Install skill",
+  settingsSkillUpdate: "Update skill",
+  settingsSkillRemove: "Remove",
+  settingsSkillInstalledToast: "Installed global SideDeck skill to {{path}}",
+  settingsSkillRemovedToast: "Removed global SideDeck skill",
+  settingsSkillOpFailed: "Skill update failed: {{message}}",
   settingsAgentToolLabel: "Expose `sidedeck` virtual CLI tool to sessions",
   settingsAgentToolHint:
     "Lets active sessions inspect panel controls, update state, push images/videos/outputs, and trigger actions via a single `sidedeck` tool (only in workspaces with .panel files).",
@@ -301,7 +317,23 @@ const zhCN: Record<keyof typeof en, string> = {
   settingsAgentSection: "会话感知（Agent Integration）",
   settingsInjectLabel: "项目含 .panel 时自动告知会话",
   settingsInjectHint:
-    "仅当项目目录存在 *.panel 文件时，才通过 appendSystemPrompt 追加精简语法说明；无 .panel 文件时零注入。",
+    "当项目目录存在 *.panel 文件时，通过 appendSystemPrompt 追加精简语法说明与面板清单。",
+  settingsColdStartLabel: "无 .panel 项目中的冷启动语义路标",
+  settingsColdStartHint:
+    "仅追加约 80 token 的极简意图路标（不挂载工具），即便你用自然语言说「加个侧栏监控/进度面板/控制台」而不提 SideDeck，AI 也能第 1 秒直读编写指南动工，避免全盘盲搜。",
+  settingsSkillLabel: "全局 Agent Skill（~/.agents/skills/sidedeck）",
+  settingsSkillHintInstalled:
+    "已安装并与当前插件路径同步，pi / codex / claude / agy 等 Agent 在任意空目录都能通过原生 Skill 机制秒识 SideDeck。",
+  settingsSkillHintOutdated:
+    "已安装但指向旧路径或旧版本，建议点击更新以同步当前插件文档路径。",
+  settingsSkillHintMissing:
+    "可选：将 SideDeck 技能安装到 ~/.agents/skills/sidedeck，让所有支持 Agent Skills 的终端与会话都能自动发现。",
+  settingsSkillInstall: "安装 Skill",
+  settingsSkillUpdate: "更新 Skill",
+  settingsSkillRemove: "移除",
+  settingsSkillInstalledToast: "已安装全局 SideDeck Skill 到 {{path}}",
+  settingsSkillRemovedToast: "已移除全局 SideDeck Skill",
+  settingsSkillOpFailed: "Skill 操作失败：{{message}}",
   settingsAgentToolLabel: "向会话开放 `sidedeck` 虚拟 CLI 工具",
   settingsAgentToolHint:
     "仅在含 .panel 文件的工作区为会话注入单个 `sidedeck` 工具，允许 AI 查看控件、修改状态、推送图片/视频到输出区并触发动作。",

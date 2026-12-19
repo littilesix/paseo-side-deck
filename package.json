@@ -1,7 +1,7 @@
 {
   "name": "paseo-side-deck",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Markdown-superset (.panel) control decks in the Explorer sidebar with live session runtime",
   "license": "MIT",
   "files": [
@@ -17,6 +17,7 @@
     "server/",
     "shared/",
     "docs/",
+    "skills/",
     "scripts/",
     "assets/"
   ],

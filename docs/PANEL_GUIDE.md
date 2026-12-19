@@ -198,6 +198,9 @@ Multiline `|` / `|-` / `>` blocks automatically detect indentation from the firs
 
 Passing `from=data.<key>` (or `from=state.<key>`) binds the output view directly to a live data source so tables, markdown, badges, HTML, and media views update automatically on that source's `interval`.
 
+- **`view=table` input format**: At least 2 lines — line 1 is the header (`>= 2` columns), remaining lines are rows (Markdown `|---|---|` divider lines are ignored automatically). Columns auto-detect TAB (`\t`), pipe (`|`), or 2+ spaces (`  `) as the delimiter.
+- **`view=badge` input format**: Renders the trimmed string as a semantic status pill (auto-tinted for keywords like `ok`/`running`/`ready`, `warn`/`pending`, `error`/`fail`).
+
 For `view=image`, `view=video`, `view=audio`, and `view=media`:
 - Accepts HTTPS URLs, `data:` URIs, or local file paths inside the workspace, panel directory, global panels directory, or user-configured extra media directories.
 - Multi-line image output renders as a 2-column thumbnail gallery; tapping any raster image opens a full-size zoom modal.

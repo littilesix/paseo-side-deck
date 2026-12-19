@@ -1,5 +1,23 @@
 import type { PanelFileRecord } from "./contracts";
 
+export function buildSideDeckColdStartHint(
+  guidePath?: string | null,
+  checkerPath?: string | null,
+): string {
+  const lines = [
+    "## SideDeck (.panel Sidebar Panels)",
+    "SideDeck is installed in Paseo: it renders any single `.panel` file (Markdown-superset, placed in the workspace root or `.paseo/panels/`) as a live Explorer sidebar UI with auto-refreshing metrics, task/progress tables, form controls, buttons, streaming shell logs, media previews, and session actions.",
+    'When the user asks — even in plain/vague language without naming "SideDeck" or ".panel" — to create a sidebar panel, control deck, task/progress monitor, status dashboard, quick-action panel, or media preview pane for this workspace, prefer writing a declarative `.panel` file over building a custom Paseo plugin. Read the authoring guide first instead of searching the filesystem:',
+  ];
+  if (guidePath) {
+    lines.push(`- Authoring guide: ${guidePath}`);
+  }
+  if (checkerPath) {
+    lines.push(`- Validate after writing: \`node ${checkerPath} <path/to/file.panel>\``);
+  }
+  return lines.join("\n");
+}
+
 export function buildSideDeckSystemPrompt(
   projectPanels: ReadonlyArray<Pick<PanelFileRecord, "name" | "relativePath" | "path">>,
   guidePath?: string | null,

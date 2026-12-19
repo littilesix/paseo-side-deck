@@ -242,6 +242,29 @@ export const getPanelGuideRpc = defineRpc({
   }),
 });
 
+export const skillStatusSchema = z.object({
+  installed: z.boolean(),
+  upToDate: z.boolean(),
+  skillPath: z.string(),
+  guidePath: z.string().nullable(),
+  checkerPath: z.string().nullable(),
+});
+export type SkillStatus = z.infer<typeof skillStatusSchema>;
+
+export const getSkillStatusRpc = defineRpc({
+  name: "panels.skill-status",
+  input: z.object({}),
+  output: skillStatusSchema,
+});
+
+export const syncSkillRpc = defineRpc({
+  name: "panels.skill-sync",
+  input: z.object({
+    action: z.enum(["install", "remove"]),
+  }),
+  output: skillStatusSchema,
+});
+
 export const runShellRpc = defineRpc({
   name: "panels.run-shell",
   input: z.object({
@@ -398,6 +421,7 @@ export const sidedeckSettings = defineSettings({
   version: 1,
   schema: z.object({
     injectSystemPrompt: z.boolean().default(true),
+    injectColdStartHint: z.boolean().default(true),
     enableAgentTool: z.boolean().default(true),
     syncAgentActivityToChat: z.boolean().default(true),
     globalPanelsDir: z.string().default(""),

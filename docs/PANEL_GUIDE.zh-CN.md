@@ -264,6 +264,9 @@ smart-review:
 :::output #gallery title="近期产物" from=data.renders view=image height=150
 ```
 
+- **`view=table` 输入格式**：至少 2 行（第 1 行为 `>= 2` 列的表头，后续为数据行，自动忽略 Markdown 的 `|---|---|` 分隔行）；列分隔符按优先级自动识别 `TAB (\t)`、`竖线 (|)` 或 `连续 2 个以上空格`。
+- **`view=badge` 输入格式**：将去空白后的文本渲染为带语义配色的状态徽章（自动识别 `ok`/`running`/`ready`、`warn`/`pending`、`error`/`fail` 等关键词）。
+
 - `view=text`（默认）：等宽流式滚动日志，自带停止、复制、插入输入框、清空按钮。
 - `view=markdown`：使用 Paseo 原生 Markdown 渲染器展示。
 - `view=table`：自动解析 Tab / `|` / 多空格分隔的表格文本。

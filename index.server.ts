@@ -22,6 +22,11 @@ import {
 } from "./server/guide";
 import { runtimeHub } from "./server/runtime-hub";
 import { runShellOnce, streamShellExecution } from "./server/shell";
+import {
+  getSideDeckSkillStatus,
+  installSideDeckSkill,
+  removeSideDeckSkill,
+} from "./server/skill";
 import { executeVirtualCli, type TimelineAppender } from "./server/virtual-cli";
 import {
   appendTimelineRpc,
@@ -30,6 +35,7 @@ import {
   dismissAgentActivityRpc,
   execVirtualCliRpc,
   getPanelGuideRpc,
+  getSkillStatusRpc,
   listPanelsRpc,
   mutateRuntimeRpc,
   readPanelAssetRpc,
@@ -39,11 +45,15 @@ import {
   savePanelPresetRpc,
   sidedeckSettings,
   streamShellSub,
+  syncSkillRpc,
   watchAgentActivitySub,
   watchPanelsSub,
   watchRuntimeSub,
 } from "./shared/contracts";
-import { buildSideDeckSystemPrompt } from "./shared/syntax-guide";
+import {
+  buildSideDeckColdStartHint,
+  buildSideDeckSystemPrompt,
+} from "./shared/syntax-guide";
 
 export default function contribute(server: PluginServerContext) {
   const initialGuidePath = resolvePluginGuidePath();
@@ -51,6 +61,7 @@ export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(sidedeckSettings);
   let cachedSettings = {
     injectSystemPrompt: true,
+    injectColdStartHint: true,
     enableAgentTool: true,
     syncAgentActivityToChat: true,
     globalPanelsDir: "",
@@ -211,6 +222,14 @@ export default function contribute(server: PluginServerContext) {
     return readPluginGuide(locale);
   });
 
+  server.handle(getSkillStatusRpc, async () => {
+    return getSideDeckSkillStatus();
+  });
+
+  server.handle(syncSkillRpc, async ({ action }) => {
+    return action === "install" ? installSideDeckSkill() : removeSideDeckSkill();
+  });
+
   server.handle(runShellRpc, async ({ command, cwd, env, timeoutMs }) => {
     return runShellOnce({
       command,
@@ -312,21 +331,34 @@ export default function contribute(server: PluginServerContext) {
     return { ok: true };
   });
 
-  // Conditionally inject concise SideDeck awareness & virtual CLI tool ONLY when the project contains *.panel files
+  // Inject full SideDeck awareness + virtual CLI tool when the project has *.panel files,
+  // or a tiny (~80-token) semantic cold-start hint (no tool) when the project has no .panel files yet.
   const stopHook = server.addHook("agent.open.before", async ({ request }) => {
     if (request.background || request.purpose !== "interactive") return;
     if (!request.cwd) return;
 
-    const wantPrompt =
-      cachedSettings.injectSystemPrompt && request.capabilities.appendSystemPrompt;
+    const canPrompt = request.capabilities.appendSystemPrompt;
+    const wantFullPrompt = cachedSettings.injectSystemPrompt && canPrompt;
+    const wantColdHint = cachedSettings.injectColdStartHint && canPrompt;
     const wantTool = cachedSettings.enableAgentTool && request.capabilities.tools;
-    if (!wantPrompt && !wantTool) return;
+    if (!wantFullPrompt && !wantColdHint && !wantTool) return;
 
     const projectPanels = await discoverProjectPanels(request.cwd);
-    if (projectPanels.length === 0) return;
+    if (projectPanels.length === 0) {
+      if (!wantColdHint) return;
+      const guidePath = resolvePluginGuidePath();
+      const checkerPath = resolvePluginCheckerPath();
+      return {
+        ...request,
+        appendSystemPrompt: [
+          ...(request.appendSystemPrompt ?? []),
+          buildSideDeckColdStartHint(guidePath, checkerPath),
+        ],
+      };
+    }
 
     const next = { ...request };
-    if (wantPrompt) {
+    if (wantFullPrompt) {
       const guidePath = resolvePluginGuidePath();
       const checkerPath = resolvePluginCheckerPath();
       next.appendSystemPrompt = [

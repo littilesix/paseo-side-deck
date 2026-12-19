@@ -1,5 +1,6 @@
 import {
   type PluginSurfaceProps,
+  useRpc,
   useSettings,
   useTranslation,
 } from "@getpaseo/plugin/client";
@@ -11,18 +12,61 @@ import {
   SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { sidedeckSettings } from "../shared/contracts";
+import {
+  getSkillStatusRpc,
+  sidedeckSettings,
+  type SkillStatus,
+  syncSkillRpc,
+} from "../shared/contracts";
 import { messages } from "./messages";
 
 export function SideDeckSettingsScreen({ theme }: PluginSurfaceProps) {
   const { t } = useTranslation(messages);
   const settings = useSettings(sidedeckSettings);
   const toast = useToast();
+  const getSkillStatus = useRpc(getSkillStatusRpc);
+  const syncSkill = useRpc(syncSkillRpc);
   const [dirDraft, setDirDraft] = useState<string | null>(null);
   const [timeoutDraft, setTimeoutDraft] = useState<string | null>(null);
   const [mediaDirsDraft, setMediaDirsDraft] = useState<string | null>(null);
+  const [skillStatus, setSkillStatus] = useState<SkillStatus | null>(null);
+  const [skillBusy, setSkillBusy] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getSkillStatus({})
+      .then((res) => {
+        if (!cancelled) setSkillStatus(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [getSkillStatus]);
+
+  const handleSyncSkill = async (action: "install" | "remove") => {
+    setSkillBusy(true);
+    try {
+      const res = await syncSkill({ action });
+      setSkillStatus(res);
+      toast.show(
+        action === "install"
+          ? t("settingsSkillInstalledToast", { path: res.skillPath })
+          : t("settingsSkillRemovedToast"),
+        { variant: "success" },
+      );
+    } catch (err) {
+      toast.error(
+        t("settingsSkillOpFailed", {
+          message: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      setSkillBusy(false);
+    }
+  };
 
   if (settings.status === "loading") {
     return (
@@ -83,6 +127,15 @@ export function SideDeckSettingsScreen({ theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSwitch
+            label={t("settingsColdStartLabel")}
+            hint={t("settingsColdStartHint")}
+            value={values.injectColdStartHint}
+            disabled={saving}
+            onValueChange={(next) => {
+              void savePatch({ injectColdStartHint: next });
+            }}
+          />
+          <SettingsSwitch
             label={t("settingsAgentToolLabel")}
             hint={t("settingsAgentToolHint")}
             value={values.enableAgentTool}
@@ -100,6 +153,89 @@ export function SideDeckSettingsScreen({ theme }: PluginSurfaceProps) {
               void savePatch({ syncAgentActivityToChat: next });
             }}
           />
+          <SettingsRow
+            label={t("settingsSkillLabel")}
+            hint={
+              skillStatus?.installed
+                ? skillStatus.upToDate
+                  ? t("settingsSkillHintInstalled")
+                  : t("settingsSkillHintOutdated")
+                : t("settingsSkillHintMissing")
+            }
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              {skillStatus?.installed && !skillStatus.upToDate ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={skillBusy}
+                  onPress={() => void handleSyncSkill("install")}
+                  style={{
+                    paddingHorizontal: 11,
+                    paddingVertical: 6,
+                    borderRadius: 6,
+                    backgroundColor: theme.colors.accent,
+                    opacity: skillBusy ? 0.6 : 1,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: theme.colors.accentForeground,
+                      fontSize: theme.fontSize?.sm ?? 12,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {t("settingsSkillUpdate")}
+                  </Text>
+                </Pressable>
+              ) : !skillStatus?.installed ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={skillBusy}
+                  onPress={() => void handleSyncSkill("install")}
+                  style={{
+                    paddingHorizontal: 11,
+                    paddingVertical: 6,
+                    borderRadius: 6,
+                    backgroundColor: theme.colors.accent,
+                    opacity: skillBusy ? 0.6 : 1,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: theme.colors.accentForeground,
+                      fontSize: theme.fontSize?.sm ?? 12,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {t("settingsSkillInstall")}
+                  </Text>
+                </Pressable>
+              ) : null}
+              {skillStatus?.installed ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={skillBusy}
+                  onPress={() => void handleSyncSkill("remove")}
+                  style={{
+                    paddingHorizontal: 11,
+                    paddingVertical: 6,
+                    borderRadius: 6,
+                    backgroundColor: theme.colors.surface2,
+                    opacity: skillBusy ? 0.6 : 1,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: theme.fontSize?.sm ?? 12,
+                    }}
+                  >
+                    {t("settingsSkillRemove")}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          </SettingsRow>
         </SettingsCard>
       </SettingsSection>
 

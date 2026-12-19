@@ -78,6 +78,7 @@ interface InlineButtonAction {
   tone: string;
   confirm?: string;
   step: ActionStep;
+  uiOnly: boolean;
 }
 
 interface OutputSlotInfo {
@@ -91,7 +92,29 @@ interface PanelSchemaSummary {
   controls: ControlDef[];
   outputs: OutputSlotInfo[];
   inlineButtons: InlineButtonAction[];
-  namedActions: Array<{ id: string; def: ActionDef; labels: string[] }>;
+  namedActions: Array<{ id: string; def: ActionDef; labels: string[]; uiOnly: boolean }>;
+}
+
+function isClientOnlyStep(step: ActionStep): boolean {
+  return (
+    step.kind === "send" ||
+    step.kind === "insert" ||
+    step.kind === "open" ||
+    step.kind === "agent"
+  );
+}
+
+function describeInlineStepBrief(step: ActionStep): string {
+  if (step.kind === "set") {
+    const pairs = Object.entries(step.assignments)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(", ");
+    return pairs ? `set ${pairs}` : "set";
+  }
+  if (step.kind === "refresh") {
+    return step.targets?.length ? `refresh ${step.targets.join(",")}` : "refresh";
+  }
+  return step.kind;
 }
 
 const KNOWN_VERBS = new Set([
@@ -194,6 +217,7 @@ function collectPanelSchema(parsed: ParsedPanel): PanelSchemaSummary {
   const seenControls = new Set<string>();
   const seenOutputs = new Set<string>();
   const usedInlineIds = new Set<string>(Object.keys(parsed.actions));
+  const seenInlineSigs = new Map<string, InlineButtonAction>();
 
   const walk = (nodes: PanelNode[]) => {
     for (const node of nodes) {
@@ -231,7 +255,9 @@ function collectPanelSchema(parsed: ParsedPanel): PanelSchemaSummary {
   const recordButton = (btn: ButtonDef) => {
     if (btn.actionRef) {
       const list = actionLabels.get(btn.actionRef) ?? [];
-      list.push(btn.label);
+      if (!list.includes(btn.label)) {
+        list.push(btn.label);
+      }
       actionLabels.set(btn.actionRef, list);
       if (btn.confirm && !actionConfirms.has(btn.actionRef)) {
         actionConfirms.set(btn.actionRef, btn.confirm);
@@ -239,7 +265,17 @@ function collectPanelSchema(parsed: ParsedPanel): PanelSchemaSummary {
       return;
     }
     if (btn.inlineAction) {
-      let base = slugifyActionLabel(btn.label, inlineButtons.length + 1);
+      // Deduplicate identical inline buttons repeated across :::if tab branches
+      const sig = `${btn.label.trim()}\u0000${JSON.stringify(btn.inlineAction)}`;
+      const existing = seenInlineSigs.get(sig);
+      if (existing) {
+        if (btn.confirm && !existing.confirm) {
+          existing.confirm = btn.confirm;
+        }
+        return;
+      }
+
+      const base = slugifyActionLabel(btn.label, inlineButtons.length + 1);
       let candidate = base;
       let suffix = 2;
       while (usedInlineIds.has(candidate)) {
@@ -247,13 +283,16 @@ function collectPanelSchema(parsed: ParsedPanel): PanelSchemaSummary {
         suffix += 1;
       }
       usedInlineIds.add(candidate);
-      inlineButtons.push({
+      const entry: InlineButtonAction = {
         id: candidate,
         label: btn.label,
         tone: btn.tone,
         confirm: btn.confirm,
         step: btn.inlineAction,
-      });
+        uiOnly: isClientOnlyStep(btn.inlineAction),
+      };
+      seenInlineSigs.set(sig, entry);
+      inlineButtons.push(entry);
     }
   };
 
@@ -263,6 +302,7 @@ function collectPanelSchema(parsed: ParsedPanel): PanelSchemaSummary {
     id,
     def: def.confirm ? def : actionConfirms.has(id) ? { ...def, confirm: actionConfirms.get(id) } : def,
     labels: actionLabels.get(id) ?? [],
+    uiOnly: def.steps.length > 0 && def.steps.every(isClientOnlyStep),
   }));
 
   return { controls, outputs, inlineButtons, namedActions };
@@ -481,7 +521,8 @@ function formatGlobalHelp(): string {
     "",
     "Usage:",
     "  ls                                           List available .panel decks",
-    "  <panel> --help | inspect [panel]             Show controls, data, outputs, and actions",
+    "  <panel> --help [section] | inspect [panel] [section]",
+    "                                               Show controls, data, outputs, actions, presets (optional filter)",
     "  <panel> state                                Dump live control state and cached data",
     "  <panel> set <key=val> [key2=val2 ...]        Update controls / state in real time",
     "  <panel> push <#id> <text|path|url> [--append] [--focus|--no-focus]",
@@ -502,45 +543,79 @@ function formatGlobalHelp(): string {
   ].join("\n");
 }
 
+type InspectSection = "controls" | "data" | "outputs" | "actions" | "presets";
+
+function parseInspectSections(args: string[]): Set<InspectSection> | null {
+  if (args.length === 0) return null;
+  const sections = new Set<InspectSection>();
+  for (const raw of args) {
+    const tok = raw.replace(/^--/, "").trim().toLowerCase();
+    if (tok === "control" || tok === "controls" || tok === "ctrl" || tok === "state") {
+      sections.add("controls");
+    } else if (tok === "data" || tok === "datasources") {
+      sections.add("data");
+    } else if (tok === "output" || tok === "outputs" || tok === "out" || tok === "slots") {
+      sections.add("outputs");
+    } else if (tok === "action" || tok === "actions" || tok === "act" || tok === "run") {
+      sections.add("actions");
+    } else if (tok === "preset" || tok === "presets") {
+      sections.add("presets");
+    }
+  }
+  return sections.size > 0 ? sections : null;
+}
+
 function formatPanelInspect(
   panel: PanelFileRecord,
   parsed: ParsedPanel,
   schema: PanelSchemaSummary,
   bucket: ReturnType<SideDeckRuntimeHub["getBucket"]>,
+  sections: Set<InspectSection> | null = null,
 ): string {
+  const want = (s: InspectSection) => !sections || sections.has(s);
+  const runnableNamed = schema.namedActions.filter((a) => !a.uiOnly);
+  const runnableInline = schema.inlineButtons.filter((b) => !b.uiOnly);
+  const uiOnlyActions = [
+    ...schema.namedActions.filter((a) => a.uiOnly).map((a) => a.id),
+    ...schema.inlineButtons.filter((b) => b.uiOnly).map((b) => `${b.id}[${b.step.kind}]`),
+  ];
+  const runnableActionCount = runnableNamed.length + runnableInline.length;
+  const dataKeys = Object.keys(parsed.dataSources);
+
   const lines: string[] = [];
   lines.push(
-    `Panel: ${panel.name} (${panel.scope}, ${panel.relativePath})${parsed.meta.title ? ` — ${parsed.meta.title}` : ""}`,
+    `Panel: ${panel.name} (${panel.scope}, ${panel.relativePath})${parsed.meta.title ? ` — ${parsed.meta.title}` : ""} [controls=${schema.controls.length} data=${dataKeys.length} outputs=${schema.outputs.length} actions=${runnableActionCount} presets=${parsed.presets.length}]`,
   );
 
-  if (schema.controls.length > 0) {
-    lines.push("", "Controls (use `<panel> set key=val` or `--key=val` with `run`):");
-    for (const c of schema.controls) {
-      const val = bucket.state[c.key] ?? c.defaultValue ?? "";
-      let meta = c.type;
-      if (c.type === "select" && c.options?.length) {
-        meta += `(${c.options.map((o) => o.value).join("|")})`;
-      } else if (c.type === "range" || c.type === "number") {
-        if (c.min !== undefined || c.max !== undefined) {
-          meta += `(${c.min ?? ""}..${c.max ?? ""})`;
+  if (want("controls")) {
+    if (schema.controls.length > 0) {
+      lines.push("", "Controls (use `<panel> set key=val` or `--key=val` with `run`):");
+      for (const c of schema.controls) {
+        const val = bucket.state[c.key] ?? c.defaultValue ?? "";
+        let meta = c.type;
+        if (c.type === "select" && c.options?.length) {
+          meta += `(${c.options.map((o) => o.value).join("|")})`;
+        } else if (c.type === "range" || c.type === "number") {
+          if (c.min !== undefined || c.max !== undefined) {
+            meta += `(${c.min ?? ""}..${c.max ?? ""})`;
+          }
         }
+        lines.push(`  --${c.key} [${meta}] = ${JSON.stringify(val)}  # ${c.label}`);
       }
-      lines.push(`  --${c.key} [${meta}] = ${JSON.stringify(val)}  # ${c.label}`);
+    }
+
+    const extraStateKeys = Object.keys(bucket.state).filter(
+      (k) => !schema.controls.some((c) => c.key === k),
+    );
+    if (extraStateKeys.length > 0) {
+      lines.push("", "Extra State:");
+      for (const k of extraStateKeys) {
+        lines.push(`  ${k} = ${JSON.stringify(bucket.state[k])}`);
+      }
     }
   }
 
-  const extraStateKeys = Object.keys(bucket.state).filter(
-    (k) => !schema.controls.some((c) => c.key === k),
-  );
-  if (extraStateKeys.length > 0) {
-    lines.push("", "Extra State:");
-    for (const k of extraStateKeys) {
-      lines.push(`  ${k} = ${JSON.stringify(bucket.state[k])}`);
-    }
-  }
-
-  const dataKeys = Object.keys(parsed.dataSources);
-  if (dataKeys.length > 0) {
+  if (want("data") && dataKeys.length > 0) {
     lines.push("", "Data Sources (use `<panel> refresh [key]`):");
     for (const k of dataKeys) {
       const val = bucket.data[k];
@@ -549,7 +624,7 @@ function formatPanelInspect(
     }
   }
 
-  if (schema.outputs.length > 0) {
+  if (want("outputs") && schema.outputs.length > 0) {
     lines.push("", "Outputs (use `<panel> push #id <value>`):");
     for (const o of schema.outputs) {
       const bind = o.from ? ` from=${o.from}` : "";
@@ -559,20 +634,29 @@ function formatPanelInspect(
     }
   }
 
-  if (schema.namedActions.length > 0 || schema.inlineButtons.length > 0) {
-    lines.push("", "Actions (use `<panel> run <id>`):");
-    for (const a of schema.namedActions) {
-      const labelNote = a.labels.length > 0 ? ` (${a.labels.join(" / ")})` : "";
-      const confirmNote = a.def.confirm ? " [confirm]" : "";
-      lines.push(`  ${a.id}${labelNote}${confirmNote}`);
+  if (want("actions") && (runnableActionCount > 0 || uiOnlyActions.length > 0)) {
+    if (runnableActionCount > 0) {
+      lines.push("", "Actions (use `<panel> run <id>`):");
+      for (const a of runnableNamed) {
+        const labelNote = a.labels.length > 0 ? ` (${a.labels.join(" / ")})` : "";
+        const confirmNote = a.def.confirm ? " [confirm]" : "";
+        lines.push(`  ${a.id}${labelNote}${confirmNote}`);
+      }
+      for (const b of runnableInline) {
+        const confirmNote = b.confirm ? " [confirm]" : "";
+        const labelNote = b.label.trim().toLowerCase() !== b.id.toLowerCase() ? ` (${b.label})` : "";
+        lines.push(`  ${b.id}${labelNote} [${describeInlineStepBrief(b.step)}]${confirmNote}`);
+      }
     }
-    for (const b of schema.inlineButtons) {
-      const confirmNote = b.confirm ? " [confirm]" : "";
-      lines.push(`  ${b.id} (${b.label}) [${b.step.kind}]${confirmNote}`);
+    if (uiOnlyActions.length > 0) {
+      lines.push(
+        "",
+        `UI-only Sidebar Buttons (${uiOnlyActions.length}, click in sidebar): ${uiOnlyActions.join(", ")}`,
+      );
     }
   }
 
-  if (parsed.presets.length > 0) {
+  if (want("presets") && parsed.presets.length > 0) {
     lines.push("", "Presets (use `<panel> preset load|save|rename|delete <name>`):");
     for (const preset of parsed.presets) {
       const keys = Object.keys(preset.values);
@@ -786,7 +870,8 @@ async function executeVirtualCliInner(
 
   // Normalize verb aliases
   if (verb === "-h" || verb === "--help" || verb === "help" || verb === "info" || verb === "inspect") {
-    const text = formatPanelInspect(panel, parsed, schema, bucket);
+    const sections = parseInspectSections(args);
+    const text = formatPanelInspect(panel, parsed, schema, bucket, sections);
     if (input.actor === "slash") {
       await syncTimelineStatus(input, `sidedeck-cli-${Date.now()}`, {
         title: `${parsed.meta.title || panel.name} — Schema`,
@@ -820,11 +905,13 @@ async function executeVirtualCliInner(
             id: a.id,
             labels: a.labels,
             confirm: Boolean(a.def.confirm),
+            uiOnly: a.uiOnly,
           })),
           ...schema.inlineButtons.map((b) => ({
             id: b.id,
             labels: [b.label],
             confirm: Boolean(b.confirm),
+            uiOnly: b.uiOnly,
           })),
         ],
         presets: parsed.presets,
@@ -1689,8 +1776,8 @@ async function executeVirtualCliInner(
 
     if (!namedEntry && !inlineEntry) {
       const list = [
-        ...schema.namedActions.map((a) => a.id),
-        ...schema.inlineButtons.map((b) => b.id),
+        ...schema.namedActions.filter((a) => !a.uiOnly).map((a) => a.id),
+        ...schema.inlineButtons.filter((b) => !b.uiOnly).map((b) => b.id),
       ];
       return {
         ok: false,
@@ -1699,8 +1786,20 @@ async function executeVirtualCliInner(
     }
 
     const actionId = namedEntry ? namedEntry.id : inlineEntry!.id;
+    const isUiOnly = namedEntry ? namedEntry.uiOnly : inlineEntry!.uiOnly;
     const confirmMsg = namedEntry ? namedEntry.def.confirm : inlineEntry!.confirm;
     const steps: ActionStep[] = namedEntry ? namedEntry.def.steps : [inlineEntry!.step];
+
+    if (isUiOnly) {
+      const kinds = Array.from(new Set(steps.map((s) => s.kind))).join("/");
+      return {
+        ok: false,
+        text: `Action "${actionId}" in ${panel.name} only contains sidebar UI steps (${kinds}) and cannot be executed from the server CLI; click it in the SideDeck sidebar.`,
+        panelId: panel.id,
+        panelPath: panel.path,
+        structured: { uiOnly: true, action: actionId },
+      };
+    }
 
     // Enforce confirmation guard for agent-initiated destructive/costly actions
     if (confirmMsg && input.actor === "agent" && !confirmed) {
