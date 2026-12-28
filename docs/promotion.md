@@ -30,7 +30,9 @@ Everything needed to launch and keep promoting SideDeck. Copy, paste, record, po
 - Not another fixed dashboard plugin. It is a declarative format + runtime; the panel is whatever you write.
 - Not a separate app. It lives in Paseo's Explorer sidebar, on every platform Paseo runs on.
 
-## 2. Assets to prepare
+## 2. Assets
+
+**Recorded and ready in `assets/`:** `demo.mp4` (52 s, captioned, 1592×868), `demo.gif` (10 s highlight, 960 px wide) and `demo-live-edit.gif` (10 s, edit → save → sidebar hot-reload). Drop `assets/demo.gif` at the top of the README and attach `demo.mp4` to posts. The checklist and storyboard below are kept for re-recording when the UI changes.
 
 | Asset | Why | How |
 | --- | --- | --- |

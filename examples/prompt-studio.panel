@@ -11,7 +11,7 @@ state:
 data:
   branch:
     sh: git -C "$PASEO_CWD" branch --show-current 2>/dev/null || echo "-"
-    interval: manual
+    interval: 15s
 ---
 
 :::metrics
@@ -34,7 +34,7 @@ data:
 
 [Review my diff][review-diff]{primary}
 
-[Explain active file](send(queue): Explain {{activeFile}} in a few short paragraphs.) [Review active file](send(queue): Review {{activeFile}} for bugs, edge cases and missing tests.) [Run checks](send(queue): Run the project's lint, typecheck and tests, then fix anything that fails.)
+[Explain active file](send(queue): Explain {{activeFile || "the active file"}} in a few short paragraphs.) [Review active file](send(queue): Review {{activeFile || "the active file"}} for bugs, edge cases and missing tests.) [Run checks](send(queue): Run the project lint, typecheck and tests, then fix anything that fails.)
 
 :::output #sent title="Last prompt" view=text height=90
 

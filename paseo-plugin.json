@@ -4,14 +4,18 @@
   "description": "Turn Markdown into a live sidebar control deck for Paseo: buttons, model picker, chat, and metrics in one .panel file.",
   "icon": "assets/icon.png",
   "media": [
-    "assets/screenshot-en.png"
+    "assets/screenshot-en.png",
+    "assets/demo.gif",
+    "assets/demo.mp4"
   ],
   "translations": {
     "zh-CN": {
       "name": "SideDeck 侧栏控制台",
       "description": "把 Markdown 变成 Paseo 侧栏里的实时控制台：按钮、模型切换、对话和数据面板，全写在一个 .panel 文件里。",
       "media": [
-        "assets/screenshot-zh-CN.png"
+        "assets/screenshot-zh-CN.png",
+        "assets/demo.gif",
+        "assets/demo.mp4"
       ]
     }
   },

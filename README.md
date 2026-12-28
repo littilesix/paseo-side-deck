@@ -2,7 +2,9 @@
 
 **Turn Markdown into a live sidebar control deck for Paseo.** Write one `.panel` file — buttons, sliders, a model picker, live chat, metrics and shell actions — and SideDeck renders it in the Explorer sidebar, wired to your agents and workspace in real time.
 
-![SideDeck in the Paseo Explorer sidebar](assets/screenshot-en.png)
+![SideDeck demo — live sidebar control decks for Paseo](assets/demo.gif)
+
+▶ [Watch the full 52-second demo](assets/demo.mp4) · [Live-edit GIF](assets/demo-live-edit.gif)
 
 Desktop, web, iOS and Android. Zero runtime dependencies. No build step: a `.panel` file is a Markdown-superset document that lives in your repo and hot-reloads as you edit.
 
