@@ -8,7 +8,7 @@ import {
   createStarterPanel,
   deletePanelPreset,
   discoverAllPanels,
-  discoverProjectPanels,
+  discoverProjectPanelMetas,
   readPanelAsset,
   readPanelMedia,
   readSinglePanelFile,
@@ -21,7 +21,12 @@ import {
   resolvePluginGuidePath,
 } from "./server/guide";
 import { runtimeHub } from "./server/runtime-hub";
-import { runShellOnce, streamShellExecution } from "./server/shell";
+import {
+  killAllActiveShells,
+  killPollShellsForSession,
+  runShellOnce,
+  streamShellExecution,
+} from "./server/shell";
 import {
   getSideDeckSkillStatus,
   installSideDeckSkill,
@@ -141,6 +146,9 @@ export default function contribute(server: PluginServerContext) {
 
   void settings.read().then(applySettings).catch(() => {});
   const stopSettingsSub = settings.subscribe(applySettings);
+  const stopSessionEmptyHook = runtimeHub.onSessionWatchersEmpty((sessionKey) => {
+    killPollShellsForSession(sessionKey);
+  });
 
   server.handle(listPanelsRpc, async ({ workspaceDir }) => {
     return discoverAllPanels(workspaceDir, cachedSettings.globalPanelsDir);
@@ -176,13 +184,14 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
-  server.handle(readPanelMediaRpc, async ({ baseDir, workspaceDir, src }) => {
+  server.handle(readPanelMediaRpc, async ({ baseDir, workspaceDir, src, ifMtimeMs }) => {
     return readPanelMedia({
       baseDir,
       workspaceDir,
       configuredGlobalDir: cachedSettings.globalPanelsDir,
       extraMediaDirs: cachedSettings.extraMediaDirs,
       src,
+      ifMtimeMs,
     });
   });
 
@@ -230,12 +239,13 @@ export default function contribute(server: PluginServerContext) {
     return action === "install" ? installSideDeckSkill() : removeSideDeckSkill();
   });
 
-  server.handle(runShellRpc, async ({ command, cwd, env, timeoutMs }) => {
+  server.handle(runShellRpc, async ({ command, cwd, env, timeoutMs, pollSessionKey }) => {
     return runShellOnce({
       command,
       cwd,
       env,
       timeoutMs: timeoutMs ?? cachedSettings.defaultTimeoutSec * 1000,
+      pollSessionKey,
     });
   });
 
@@ -264,18 +274,19 @@ export default function contribute(server: PluginServerContext) {
     return { ok: true };
   });
 
-  server.handle(watchRuntimeSub, ({ sessionKey }, { push, signal }) => {
+  server.handle(watchRuntimeSub, ({ sessionKey, clientId }, { push, signal }) => {
     return runtimeHub.watchSession(
       sessionKey,
       (payload) => {
         void push(payload).catch(() => {});
       },
       signal,
+      clientId,
     );
   });
 
-  server.handle(mutateRuntimeRpc, async ({ sessionKey, panelId, mutation }) => {
-    const revision = runtimeHub.applyMutation(sessionKey, panelId, mutation);
+  server.handle(mutateRuntimeRpc, async ({ sessionKey, panelId, mutation, clientId }) => {
+    const revision = runtimeHub.applyMutation(sessionKey, panelId, mutation, clientId);
     return { ok: true, revision };
   });
 
@@ -343,7 +354,7 @@ export default function contribute(server: PluginServerContext) {
     const wantTool = cachedSettings.enableAgentTool && request.capabilities.tools;
     if (!wantFullPrompt && !wantColdHint && !wantTool) return;
 
-    const projectPanels = await discoverProjectPanels(request.cwd);
+    const projectPanels = await discoverProjectPanelMetas(request.cwd);
     if (projectPanels.length === 0) {
       if (!wantColdHint) return;
       const guidePath = resolvePluginGuidePath();
@@ -375,6 +386,8 @@ export default function contribute(server: PluginServerContext) {
   return () => {
     stopHook();
     stopSettingsSub();
+    stopSessionEmptyHook();
+    killAllActiveShells();
     runtimeHub.dispose();
   };
 }

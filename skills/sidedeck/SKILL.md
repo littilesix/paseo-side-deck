@@ -14,6 +14,7 @@ Use a single `.panel` file instead of scaffolding a full Paseo plugin whenever t
 - Status dashboard / metric cards / live tables (`data:` with `interval: 5s` + `:::metrics` / `:::output view=table`)
 - Quick-action button bar or form controls for scripts, services, or media tools
 - Sidebar image / video / audio preview pane (`:::output view=image|video|audio|media`)
+- Paseo-native model picker (`model(...)`), two-layer session picker (`session(...)` / `:::session`), chat composer (`composer(...)` / `:::composer`), or embedded live chat (`:::chat`)
 - Session shortcuts (`send:`, `send(queue):`, `insert:`, `timeline:`, `agent:`)
 
 ## Authoritative Docs & Validator (Read First — Never `grep` the Filesystem)

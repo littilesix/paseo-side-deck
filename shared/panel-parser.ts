@@ -25,6 +25,7 @@ export type ActionStep =
     }
   | {
       kind: "agent";
+      provider?: string;
       model?: string;
       mode?: string;
       thinking?: string;
@@ -87,7 +88,52 @@ export type ControlType =
   | "select"
   | "list"
   | "toggle"
-  | "range";
+  | "range"
+  | "model"
+  | "composer"
+  | "session";
+
+export interface ModelControlConfig {
+  bindSession: boolean;
+  providers?: string[];
+  showThinking: boolean;
+  showMode: boolean;
+  showProfiles: boolean;
+}
+
+export type ComposerTargetMode = "session" | "new" | "sync" | "action";
+
+export interface ComposerControlConfig {
+  target: ComposerTargetMode;
+  behavior: "queue" | "interrupt" | "default";
+  showModel: boolean;
+  showMode: boolean;
+  showThinking: boolean;
+  modelKey?: string;
+  providers?: string[];
+  clearOnSubmit: boolean;
+  sendLabel?: string;
+  minHeight?: number;
+}
+
+export type SessionGroupBy = "status" | "project" | "host" | "workspace" | "none";
+export type SessionTitleMode = "title" | "workspace" | "model" | "path";
+export type SessionShowFilter = "all" | "active" | "running" | "attention" | "idle";
+
+export interface SessionControlConfig {
+  groupBy: SessionGroupBy;
+  titleMode: SessionTitleMode;
+  show: SessionShowFilter;
+  showClosed: boolean;
+  hosts?: string[];
+  projects?: string[];
+  labels?: string[];
+  showBackground: boolean;
+  multi: boolean;
+  inline: boolean;
+  maxHeight?: number;
+  openOnSelect: boolean;
+}
 
 export interface ControlOption {
   value: string;
@@ -107,8 +153,12 @@ export interface ControlDef {
   step?: number;
   onValue?: string;
   offValue?: string;
+  modelConfig?: ModelControlConfig;
+  composerConfig?: ComposerControlConfig;
+  sessionConfig?: SessionControlConfig;
   when?: string;
   onChange?: ActionStep;
+  onChangeActionRef?: string;
 }
 
 export interface MetricDef {
@@ -121,6 +171,8 @@ export interface DataSourceDef {
   key: string;
   command: string;
   intervalMs?: number;
+  manual?: boolean;
+  eager?: boolean;
   cwd?: string;
 }
 
@@ -198,6 +250,16 @@ export type PanelNode =
       autoHeight: boolean;
       resourceDomains?: string[];
       connectDomains?: string[];
+      dataKeys?: string[];
+    }
+  | {
+      type: "chat";
+      agentExpr?: string;
+      hostExpr?: string;
+      title?: string;
+      height?: number;
+      composerControls: "all" | "none" | "hidden";
+      placeholder?: string;
     };
 
 export type PanelRuntimeScope = "workspace" | "session";
@@ -222,6 +284,18 @@ export interface ParsedPanel {
   presets: PanelPresetDef[];
   nodes: PanelNode[];
   diagnostics: string[];
+}
+
+function isManualIntervalValue(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim().toLowerCase();
+  return (
+    trimmed === "manual" ||
+    trimmed === "none" ||
+    trimmed === "off" ||
+    trimmed === "false" ||
+    trimmed === "0"
+  );
 }
 
 export function parseDurationMs(raw: string | undefined): number | undefined {
@@ -438,12 +512,17 @@ function parseFrontmatter(
           const hasExplicitInterval =
             Object.prototype.hasOwnProperty.call(obj, "interval") ||
             Object.prototype.hasOwnProperty.call(obj, "refresh");
+          const rawInterval = obj.interval ?? obj.refresh;
+          const isManual = hasExplicitInterval && isManualIntervalValue(rawInterval);
+          const eager = parseBoolFlag(obj.eager ?? obj.background, false);
           dataSources[key] = {
             key,
             command: obj.sh ?? obj.cmd ?? obj.command ?? "",
             intervalMs: hasExplicitInterval
-              ? parseDurationMs(obj.interval ?? obj.refresh)
+              ? parseDurationMs(rawInterval)
               : meta.refreshMs,
+            ...(isManual ? { manual: true } : {}),
+            ...(eager ? { eager: true } : {}),
             cwd: obj.cwd,
           };
           currentDataKey = "";
@@ -475,6 +554,13 @@ function parseFrontmatter(
           dataSources[currentDataKey].command = subVal;
         } else if (subKey === "interval" || subKey === "refresh") {
           dataSources[currentDataKey].intervalMs = parseDurationMs(subVal);
+          if (isManualIntervalValue(subVal)) {
+            dataSources[currentDataKey].manual = true;
+          } else {
+            dataSources[currentDataKey].manual = false;
+          }
+        } else if (subKey === "eager" || subKey === "background") {
+          dataSources[currentDataKey].eager = parseBoolFlag(subVal, false);
         } else if (subKey === "cwd") {
           dataSources[currentDataKey].cwd = subVal;
         }
@@ -551,7 +637,7 @@ export function parseInlineActionSpec(raw: string): ActionStep | null {
     };
   }
 
-  // agent: thinking=high, mode=plan | agent: new <prompt> | agent: interrupt
+  // agent: provider=..., model=..., thinking=high, mode=plan | agent: new <prompt> | agent: interrupt
   const agentMatch = /^agent\s*:\s*([\s\S]*)$/i.exec(trimmed);
   if (agentMatch) {
     const body = agentMatch[1].trim();
@@ -565,13 +651,22 @@ export function parseInlineActionSpec(raw: string): ActionStep | null {
     const step: Extract<ActionStep, { kind: "agent" }> = { kind: "agent" };
     const metadata: Record<string, string | number | boolean | null> = {};
     for (const part of splitTopLevel(body, ",")) {
-      const eqIdx = part.indexOf("=");
+      const pTrim = part.trim();
+      if (!pTrim) continue;
+      const inlineNew = /^new\s+([\s\S]+)$/i.exec(pTrim);
+      if (inlineNew) {
+        step.newPrompt = inlineNew[1].trim();
+        continue;
+      }
+      const eqIdx = pTrim.indexOf("=");
       if (eqIdx === -1) continue;
-      const k = part.slice(0, eqIdx).trim();
-      const v = stripQuotes(part.slice(eqIdx + 1));
-      if (k === "model") step.model = v;
+      const k = pTrim.slice(0, eqIdx).trim();
+      const v = stripQuotes(pTrim.slice(eqIdx + 1));
+      if (k === "provider") step.provider = v;
+      else if (k === "model") step.model = v;
       else if (k === "mode") step.mode = v;
       else if (k === "thinking") step.thinking = v;
+      else if (k === "new" || k === "newAgent" || k === "prompt") step.newPrompt = v;
       else if (k.startsWith("meta.") || k.startsWith("metadata.")) {
         const metaKey = k.replace(/^(?:meta|metadata)\./, "");
         metadata[metaKey] = v === "null" ? null : parseScalar(v);
@@ -837,6 +932,309 @@ function findMatching(str: string, startIdx: number, open: string, close: string
   return -1;
 }
 
+function parseBoolFlag(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined) return fallback;
+  const lower = stripQuotes(raw).trim().toLowerCase();
+  if (lower === "true" || lower === "1" || lower === "yes" || lower === "on") return true;
+  if (lower === "false" || lower === "0" || lower === "no" || lower === "off") return false;
+  return fallback;
+}
+
+function parseProviderFilterList(raw?: string): string[] | undefined {
+  if (!raw) return undefined;
+  const items = stripQuotes(raw)
+    .split(/[|,;\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return items.length > 0 ? Array.from(new Set(items)) : undefined;
+}
+
+function parseModelControlArgs(argsStr: string): {
+  modelConfig: ModelControlConfig;
+  placeholder?: string;
+} {
+  let bindSession = false;
+  let providers: string[] | undefined;
+  let showThinking = true;
+  let explicitShowMode: boolean | undefined;
+  let showProfiles = true;
+  let placeholder: string | undefined;
+
+  for (const rawPart of splitTopLevel(argsStr, ",")) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) {
+      const lower = stripQuotes(part).toLowerCase();
+      if (lower === "session" || lower === "bind=session") {
+        bindSession = true;
+      } else if (lower === "mode" || lower === "modes") {
+        explicitShowMode = true;
+      } else if (lower === "no-thinking") {
+        showThinking = false;
+      } else if (lower === "no-profiles") {
+        showProfiles = false;
+      } else if (!placeholder) {
+        placeholder = stripQuotes(part);
+      }
+      continue;
+    }
+    const k = part.slice(0, eqIdx).trim().toLowerCase();
+    const v = stripQuotes(part.slice(eqIdx + 1));
+    if (k === "bind") {
+      bindSession = v.toLowerCase() === "session" || v.toLowerCase() === "agent";
+    } else if (k === "providers" || k === "provider") {
+      providers = parseProviderFilterList(v);
+    } else if (k === "thinking" || k === "effort") {
+      showThinking = parseBoolFlag(v, true);
+    } else if (k === "mode" || k === "modes") {
+      explicitShowMode = parseBoolFlag(v, false);
+    } else if (k === "profiles" || k === "profile") {
+      showProfiles = parseBoolFlag(v, true);
+    } else if (k === "placeholder") {
+      placeholder = v;
+    }
+  }
+
+  return {
+    modelConfig: {
+      bindSession,
+      providers,
+      showThinking,
+      showMode: explicitShowMode ?? bindSession,
+      showProfiles,
+    },
+    placeholder,
+  };
+}
+
+function parseComposerControlArgs(
+  argsStr: string,
+  hasCustomAction: boolean,
+): {
+  composerConfig: ComposerControlConfig;
+  placeholder?: string;
+} {
+  let explicitTarget: ComposerTargetMode | undefined;
+  let behavior: "queue" | "interrupt" | "default" = "queue";
+  let explicitShowModel: boolean | undefined;
+  let explicitShowThinking: boolean | undefined;
+  let showMode = false;
+  let modelKey: string | undefined;
+  let providers: string[] | undefined;
+  let explicitClear: boolean | undefined;
+  let sendLabel: string | undefined;
+  let minHeight: number | undefined;
+  let placeholder: string | undefined;
+
+  for (const rawPart of splitTopLevel(argsStr, ",")) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) {
+      const cleaned = stripQuotes(part);
+      const lower = cleaned.toLowerCase();
+      if (lower === "session" || lower === "new" || lower === "sync" || lower === "action") {
+        explicitTarget = lower;
+      } else if (lower === "queue" || lower === "interrupt") {
+        behavior = lower;
+      } else if (!placeholder) {
+        placeholder = cleaned;
+      }
+      continue;
+    }
+    const k = part.slice(0, eqIdx).trim().toLowerCase();
+    const v = stripQuotes(part.slice(eqIdx + 1));
+    const vLower = v.toLowerCase();
+    if (k === "target" || k === "bind") {
+      if (vLower === "session" || vLower === "agent") explicitTarget = "session";
+      else if (vLower === "new" || vLower === "new-agent" || vLower === "spawn") explicitTarget = "new";
+      else if (vLower === "sync" || vLower === "composer") explicitTarget = "sync";
+      else if (vLower === "action" || vLower === "custom") explicitTarget = "action";
+    } else if (k === "behavior") {
+      if (vLower === "queue" || vLower === "interrupt" || vLower === "default") {
+        behavior = vLower;
+      }
+    } else if (k === "model" || k === "models") {
+      explicitShowModel = parseBoolFlag(v, true);
+    } else if (k === "thinking" || k === "effort") {
+      explicitShowThinking = parseBoolFlag(v, true);
+    } else if (k === "mode" || k === "modes") {
+      showMode = parseBoolFlag(v, false);
+    } else if (k === "modelkey" || k === "model_key") {
+      modelKey = v.replace(/^state\./, "").trim() || undefined;
+    } else if (k === "providers" || k === "provider") {
+      providers = parseProviderFilterList(v);
+    } else if (k === "clear" || k === "clearonsubmit") {
+      explicitClear = parseBoolFlag(v, true);
+    } else if (k === "sendlabel" || k === "submitlabel" || k === "button" || k === "send") {
+      sendLabel = v || undefined;
+    } else if (k === "placeholder") {
+      placeholder = v;
+    } else if (k === "height") {
+      const n = Number(v);
+      if (Number.isFinite(n) && n >= 40) minHeight = Math.round(n);
+    } else if (k === "rows") {
+      const n = Number(v);
+      if (Number.isFinite(n) && n >= 1) minHeight = Math.max(44, Math.round(n * 22 + 16));
+    }
+  }
+
+  const target: ComposerTargetMode = explicitTarget ?? (hasCustomAction ? "action" : "session");
+  const showModel = explicitShowModel ?? (target === "session" || target === "new");
+  const showThinking = explicitShowThinking ?? showModel;
+  const clearOnSubmit = explicitClear ?? target !== "sync";
+
+  return {
+    composerConfig: {
+      target,
+      behavior,
+      showModel,
+      showMode,
+      showThinking,
+      modelKey,
+      providers,
+      clearOnSubmit,
+      sendLabel,
+      minHeight,
+    },
+    placeholder,
+  };
+}
+
+function normalizeSessionGroupBy(raw?: string): SessionGroupBy {
+  const v = stripQuotes(raw ?? "").trim().toLowerCase();
+  if (v === "project" || v === "projects") return "project";
+  if (v === "host" || v === "hosts" || v === "server") return "host";
+  if (v === "workspace" || v === "workspaces" || v === "ws") return "workspace";
+  if (v === "none" || v === "flat" || v === "off") return "none";
+  return "status";
+}
+
+function normalizeSessionTitleMode(raw?: string): SessionTitleMode {
+  const v = stripQuotes(raw ?? "").trim().toLowerCase();
+  if (v === "workspace" || v === "ws" || v === "branch") return "workspace";
+  if (v === "model" || v === "provider") return "model";
+  if (v === "path" || v === "cwd" || v === "dir") return "path";
+  return "title";
+}
+
+function normalizeSessionShowFilter(raw?: string): SessionShowFilter {
+  const v = stripQuotes(raw ?? "").trim().toLowerCase();
+  if (v === "active" || v === "live") return "active";
+  if (v === "running" || v === "busy") return "running";
+  if (v === "attention" || v === "needs_input" || v === "pending" || v === "error") {
+    return "attention";
+  }
+  if (v === "idle" || v === "done" || v === "ready") return "idle";
+  return "all";
+}
+
+function parseSessionFilterValues(raw?: string): string[] | undefined {
+  if (!raw) return undefined;
+  const cleaned = stripQuotes(raw).trim();
+  if (!cleaned || cleaned.toLowerCase() === "all") return undefined;
+  const items = cleaned
+    .split(/[|,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return items.length > 0 ? Array.from(new Set(items)) : undefined;
+}
+
+function parseSessionControlArgs(argsStr: string): {
+  sessionConfig: SessionControlConfig;
+  placeholder?: string;
+} {
+  let groupBy: SessionGroupBy = "status";
+  let titleMode: SessionTitleMode = "title";
+  let show: SessionShowFilter = "all";
+  let showClosed = false;
+  let hosts: string[] | undefined;
+  let projects: string[] | undefined;
+  let labels: string[] | undefined;
+  let showBackground = false;
+  let multi = false;
+  let inline = false;
+  let maxHeight: number | undefined;
+  let openOnSelect = false;
+  let placeholder: string | undefined;
+
+  for (const rawPart of splitTopLevel(argsStr, ",")) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) {
+      const cleaned = stripQuotes(part);
+      const lower = cleaned.toLowerCase();
+      if (lower === "multi" || lower === "multiple") {
+        multi = true;
+      } else if (lower === "inline" || lower === "list") {
+        inline = true;
+      } else if (lower === "background" || lower === "bg") {
+        showBackground = true;
+      } else if (lower === "closed") {
+        showClosed = true;
+      } else if (lower === "open") {
+        openOnSelect = true;
+      } else if (!placeholder) {
+        placeholder = cleaned;
+      }
+      continue;
+    }
+
+    const k = part.slice(0, eqIdx).trim().toLowerCase();
+    const v = stripQuotes(part.slice(eqIdx + 1));
+    if (k === "group" || k === "groupby" || k === "group_by") {
+      groupBy = normalizeSessionGroupBy(v);
+    } else if (k === "title" || k === "titlemode" || k === "title_mode" || k === "display") {
+      titleMode = normalizeSessionTitleMode(v);
+    } else if (k === "show" || k === "status" || k === "filter") {
+      show = normalizeSessionShowFilter(v);
+    } else if (k === "closed" || k === "showclosed" || k === "includeclosed") {
+      showClosed = parseBoolFlag(v, false);
+    } else if (k === "host" || k === "hosts") {
+      hosts = parseSessionFilterValues(v);
+    } else if (k === "project" || k === "projects") {
+      projects = parseSessionFilterValues(v);
+    } else if (k === "label" || k === "labels" || k === "tag" || k === "tags") {
+      labels = parseSessionFilterValues(v);
+    } else if (k === "background" || k === "showbackground" || k === "bg") {
+      showBackground = parseBoolFlag(v, false);
+    } else if (k === "multi" || k === "multiple") {
+      multi = parseBoolFlag(v, false);
+    } else if (k === "inline") {
+      inline = parseBoolFlag(v, false);
+    } else if (k === "view") {
+      inline = v.toLowerCase() === "list" || v.toLowerCase() === "inline";
+    } else if (k === "height" || k === "maxheight") {
+      const n = Number(v);
+      if (Number.isFinite(n) && n >= 120) maxHeight = Math.round(n);
+    } else if (k === "open" || k === "openonselect" || k === "focus") {
+      openOnSelect = parseBoolFlag(v, false);
+    } else if (k === "placeholder") {
+      placeholder = v;
+    }
+  }
+
+  return {
+    sessionConfig: {
+      groupBy,
+      titleMode,
+      show,
+      showClosed,
+      hosts,
+      projects,
+      labels,
+      showBackground,
+      multi,
+      inline,
+      maxHeight,
+      openOnSelect,
+    },
+    placeholder,
+  };
+}
+
 function parseControlLine(rawLine: string, diagnostics: string[]): ControlDef | null {
   let line = rawLine.trim();
   if (!line || line.startsWith("#")) return null;
@@ -844,15 +1242,22 @@ function parseControlLine(rawLine: string, diagnostics: string[]): ControlDef | 
     line = line.slice(2).trim();
   }
 
-  // Extract optional onChange trailing `-> action`
+  // Extract optional onChange/onSubmit trailing `-> action` or `-> [actionId]`
   let onChange: ActionStep | undefined;
+  let onChangeActionRef: string | undefined;
   const arrowIdx = findTopLevelToken(line, "->");
   if (arrowIdx !== -1) {
     const actionStr = line.slice(arrowIdx + 2).trim();
-    const parsedAction = parseInlineActionSpec(actionStr);
-    if (parsedAction) {
-      onChange = parsedAction;
+    const refMatch = /^\[([^\]]+)\]$/.exec(actionStr);
+    if (refMatch && refMatch[1].trim()) {
+      onChangeActionRef = refMatch[1].trim();
       line = line.slice(0, arrowIdx).trim();
+    } else {
+      const parsedAction = parseInlineActionSpec(actionStr);
+      if (parsedAction) {
+        onChange = parsedAction;
+        line = line.slice(0, arrowIdx).trim();
+      }
     }
   }
 
@@ -887,7 +1292,7 @@ function parseControlLine(rawLine: string, diagnostics: string[]): ControlDef | 
   }
 
   // Parse `type[(args)] [= default]`
-  const typeMatch = /^([a-zA-Z_]+)\s*(?:\(([\s\S]*)\))?/.exec(right);
+  const typeMatch = /^([a-zA-Z_-]+)\s*(?:\(([\s\S]*)\))?/.exec(right);
   if (!typeMatch) {
     diagnostics.push(`Invalid control spec for "${key}": ${right}`);
     return null;
@@ -922,6 +1327,7 @@ function parseControlLine(rawLine: string, diagnostics: string[]): ControlDef | 
     type: normalizeControlType(rawType),
     when,
     onChange,
+    onChangeActionRef,
   };
 
   if (control.type === "input" || control.type === "textarea" || control.type === "password") {
@@ -1003,6 +1409,24 @@ function parseControlLine(rawLine: string, diagnostics: string[]): ControlDef | 
     } else {
       control.defaultValue = isOnDefault;
     }
+  } else if (control.type === "model") {
+    const parsedModel = parseModelControlArgs(argsStr);
+    control.modelConfig = parsedModel.modelConfig;
+    if (parsedModel.placeholder) control.placeholder = parsedModel.placeholder;
+    if (defaultRaw !== undefined) control.defaultValue = stripQuotes(defaultRaw);
+  } else if (control.type === "composer") {
+    const parsedComp = parseComposerControlArgs(
+      argsStr,
+      Boolean(onChange || onChangeActionRef),
+    );
+    control.composerConfig = parsedComp.composerConfig;
+    if (parsedComp.placeholder) control.placeholder = parsedComp.placeholder;
+    if (defaultRaw !== undefined) control.defaultValue = stripQuotes(defaultRaw);
+  } else if (control.type === "session") {
+    const parsedSession = parseSessionControlArgs(argsStr);
+    control.sessionConfig = parsedSession.sessionConfig;
+    if (parsedSession.placeholder) control.placeholder = parsedSession.placeholder;
+    if (defaultRaw !== undefined) control.defaultValue = stripQuotes(defaultRaw);
   }
 
   return control;
@@ -1017,6 +1441,29 @@ function normalizeControlType(raw: string): ControlType {
   if (raw === "list") return "list";
   if (raw === "bool" || raw === "toggle" || raw === "switch") return "toggle";
   if (raw === "range" || raw === "slider") return "range";
+  if (raw === "model" || raw === "model-picker" || raw === "model_picker" || raw === "llm") {
+    return "model";
+  }
+  if (
+    raw === "composer" ||
+    raw === "chat-input" ||
+    raw === "chat_input" ||
+    raw === "prompt-box" ||
+    raw === "prompt_box"
+  ) {
+    return "composer";
+  }
+  if (
+    raw === "session" ||
+    raw === "session-picker" ||
+    raw === "session_picker" ||
+    raw === "agent-picker" ||
+    raw === "agent_picker" ||
+    raw === "agent-select" ||
+    raw === "agent_select"
+  ) {
+    return "session";
+  }
   return "input";
 }
 
@@ -1356,9 +1803,10 @@ function buildStepFromRecord(
     }
   }
 
-  if ("thinking" in rec || "mode" in rec || "model" in rec || "newAgent" in rec) {
+  if ("provider" in rec || "thinking" in rec || "mode" in rec || "model" in rec || "newAgent" in rec) {
     return {
       kind: "agent",
+      provider: rec.provider,
       model: rec.model,
       mode: rec.mode,
       thinking: rec.thinking,
@@ -1763,6 +2211,194 @@ export function parsePanelDocument(source: string): ParsedPanel {
   };
 }
 
+function parseComposerDirective(rest: string, indexHint: number): ControlDef {
+  let working = rest.trim();
+  let onChange: ActionStep | undefined;
+  let onChangeActionRef: string | undefined;
+
+  const arrowIdx = findTopLevelToken(working, "->");
+  if (arrowIdx !== -1) {
+    const actionStr = working.slice(arrowIdx + 2).trim();
+    const refMatch = /^\[([^\]]+)\]$/.exec(actionStr);
+    if (refMatch && refMatch[1].trim()) {
+      onChangeActionRef = refMatch[1].trim();
+      working = working.slice(0, arrowIdx).trim();
+    } else {
+      const parsedAction = parseInlineActionSpec(actionStr);
+      if (parsedAction) {
+        onChange = parsedAction;
+        working = working.slice(0, arrowIdx).trim();
+      }
+    }
+  }
+
+  const key = extractAttrValue(working, ["key", "id"]) || `composer_${indexHint}`;
+  const label = extractAttrValue(working, ["label", "title"]) ?? "";
+  const placeholder = extractAttrValue(working, ["placeholder"]);
+  const rawTarget = extractAttrValue(working, ["target", "bind"])?.toLowerCase();
+  const rawBehavior = extractAttrValue(working, ["behavior"])?.toLowerCase();
+  const rawModel = extractAttrValue(working, ["model", "models"]);
+  const rawThinking = extractAttrValue(working, ["thinking", "effort"]);
+  const rawMode = extractAttrValue(working, ["mode", "modes"]);
+  const modelKey = extractAttrValue(working, ["modelKey", "model_key"])?.replace(/^state\./, "");
+  const providers = parseProviderFilterList(extractAttrValue(working, ["providers", "provider"]));
+  const rawClear = extractAttrValue(working, ["clear", "clearOnSubmit"]);
+  const sendLabel = extractAttrValue(working, ["sendLabel", "submitLabel", "button", "send"]);
+  const rawHeight = extractAttrValue(working, ["height"]);
+  const rawRows = extractAttrValue(working, ["rows"]);
+
+  let target: ComposerTargetMode = onChange || onChangeActionRef ? "action" : "session";
+  if (rawTarget === "session" || rawTarget === "agent") target = "session";
+  else if (rawTarget === "new" || rawTarget === "new-agent" || rawTarget === "spawn") target = "new";
+  else if (rawTarget === "sync" || rawTarget === "composer") target = "sync";
+  else if (rawTarget === "action" || rawTarget === "custom") target = "action";
+
+  const behavior: "queue" | "interrupt" | "default" =
+    rawBehavior === "interrupt" || rawBehavior === "default" ? rawBehavior : "queue";
+  const showModel =
+    rawModel !== undefined ? parseBoolFlag(rawModel, true) : target === "session" || target === "new";
+  const showThinking =
+    rawThinking !== undefined ? parseBoolFlag(rawThinking, showModel) : showModel;
+  const showMode = parseBoolFlag(rawMode, false);
+  const clearOnSubmit =
+    rawClear !== undefined ? parseBoolFlag(rawClear, true) : target !== "sync";
+
+  let minHeight: number | undefined;
+  if (rawHeight && Number.isFinite(Number(rawHeight))) {
+    minHeight = Math.max(40, Math.round(Number(rawHeight)));
+  } else if (rawRows && Number.isFinite(Number(rawRows))) {
+    minHeight = Math.max(44, Math.round(Number(rawRows) * 22 + 16));
+  }
+
+  return {
+    key,
+    label,
+    type: "composer",
+    placeholder,
+    composerConfig: {
+      target,
+      behavior,
+      showModel,
+      showMode,
+      showThinking,
+      modelKey,
+      providers,
+      clearOnSubmit,
+      sendLabel,
+      minHeight,
+    },
+    onChange,
+    onChangeActionRef,
+  };
+}
+
+function parseSessionDirective(rest: string, indexHint: number): ControlDef {
+  let working = rest.trim();
+  let onChange: ActionStep | undefined;
+  let onChangeActionRef: string | undefined;
+
+  const arrowIdx = findTopLevelToken(working, "->");
+  if (arrowIdx !== -1) {
+    const actionStr = working.slice(arrowIdx + 2).trim();
+    const refMatch = /^\[([^\]]+)\]$/.exec(actionStr);
+    if (refMatch && refMatch[1].trim()) {
+      onChangeActionRef = refMatch[1].trim();
+      working = working.slice(0, arrowIdx).trim();
+    } else {
+      const parsedAction = parseInlineActionSpec(actionStr);
+      if (parsedAction) {
+        onChange = parsedAction;
+        working = working.slice(0, arrowIdx).trim();
+      }
+    }
+  }
+
+  const key = extractAttrValue(working, ["key", "id"]) || `session_${indexHint}`;
+  const label = extractAttrValue(working, ["label", "title"]) ?? "";
+  const placeholder = extractAttrValue(working, ["placeholder"]);
+  const groupBy = normalizeSessionGroupBy(extractAttrValue(working, ["group", "groupBy", "group_by"]));
+  const titleMode = normalizeSessionTitleMode(
+    extractAttrValue(working, ["titleMode", "title_mode", "display"]),
+  );
+  const show = normalizeSessionShowFilter(extractAttrValue(working, ["show", "status", "filter"]));
+  const showClosed = parseBoolFlag(extractAttrValue(working, ["closed", "showClosed"]), false);
+  const hosts = parseSessionFilterValues(extractAttrValue(working, ["host", "hosts"]));
+  const projects = parseSessionFilterValues(extractAttrValue(working, ["project", "projects"]));
+  const labels = parseSessionFilterValues(
+    extractAttrValue(working, ["label", "labels", "tag", "tags"]),
+  );
+  const showBackground = parseBoolFlag(
+    extractAttrValue(working, ["background", "showBackground", "bg"]),
+    false,
+  );
+  const multi = parseBoolFlag(extractAttrValue(working, ["multi", "multiple"]), false);
+  const viewAttr = extractAttrValue(working, ["view"])?.toLowerCase();
+  const inline =
+    viewAttr !== undefined
+      ? viewAttr === "list" || viewAttr === "inline"
+      : parseBoolFlag(extractAttrValue(working, ["inline"]), false);
+  const rawHeight = extractAttrValue(working, ["height", "maxHeight"]);
+  const maxHeight =
+    rawHeight && Number.isFinite(Number(rawHeight)) && Number(rawHeight) >= 120
+      ? Math.round(Number(rawHeight))
+      : undefined;
+  const openOnSelect = parseBoolFlag(
+    extractAttrValue(working, ["open", "openOnSelect", "focus"]),
+    false,
+  );
+
+  return {
+    key,
+    label,
+    type: "session",
+    placeholder,
+    sessionConfig: {
+      groupBy,
+      titleMode,
+      show,
+      showClosed,
+      hosts,
+      projects,
+      labels,
+      showBackground,
+      multi,
+      inline,
+      maxHeight,
+      openOnSelect,
+    },
+    onChange,
+    onChangeActionRef,
+  };
+}
+
+function parseChatDirective(rest: string): Extract<PanelNode, { type: "chat" }> {
+  const agentExpr = extractAttrValue(rest, ["agent", "agentId", "id"]);
+  const hostExpr = extractAttrValue(rest, ["host", "hostId", "serverId"]);
+  const title = extractAttrValue(rest, ["title"]);
+  const placeholder = extractAttrValue(rest, ["placeholder"]);
+  const heightRaw = extractAttrValue(rest, ["height"]);
+  const height =
+    heightRaw && Number.isFinite(Number(heightRaw)) && Number(heightRaw) >= 160
+      ? Math.round(Number(heightRaw))
+      : undefined;
+  const controlsRaw = extractAttrValue(rest, ["controls", "composer"])?.toLowerCase();
+  const composerControls: "all" | "none" | "hidden" =
+    controlsRaw === "false" || controlsRaw === "off" || controlsRaw === "hidden"
+      ? "hidden"
+      : controlsRaw === "none" || controlsRaw === "minimal" || controlsRaw === "simple"
+        ? "none"
+        : "all";
+  return {
+    type: "chat",
+    agentExpr,
+    hostExpr,
+    title,
+    height,
+    composerControls,
+    placeholder,
+  };
+}
+
 function validateActionRefs(
   nodes: PanelNode[],
   actions: Record<string, ActionDef>,
@@ -1773,6 +2409,17 @@ function validateActionRefs(
       for (const btn of node.buttons) {
         if (btn.actionRef && !Object.prototype.hasOwnProperty.call(actions, btn.actionRef)) {
           diagnostics.push(`Undefined action reference [${btn.actionRef}] on button "${btn.label}"`);
+        }
+      }
+    } else if (node.type === "controls") {
+      for (const ctrl of node.controls) {
+        if (
+          ctrl.onChangeActionRef &&
+          !Object.prototype.hasOwnProperty.call(actions, ctrl.onChangeActionRef)
+        ) {
+          diagnostics.push(
+            `Undefined action reference [${ctrl.onChangeActionRef}] on control "${ctrl.key}"`,
+          );
         }
       }
     } else if (node.type === "conditional") {
@@ -1864,6 +2511,7 @@ function parseBlockLines(
         const heightMatch = /\bheight=(\d+)/i.exec(info);
         const fenceAllow = parseDomainList(extractAttrValue(info, ["allow", "resources"]));
         const fenceConnect = parseDomainList(extractAttrValue(info, ["connect"]));
+        const fenceDataKeys = parseProviderFilterList(extractAttrValue(info, ["data", "needs"]));
         const blockLines: string[] = [];
         i += 1;
         while (i < lines.length && !isClosingFence(lines[i].trim(), fenceChar, fenceLen)) {
@@ -1881,6 +2529,7 @@ function parseBlockLines(
           autoHeight: !heightMatch,
           resourceDomains: fenceAllow,
           connectDomains: fenceConnect,
+          dataKeys: fenceDataKeys,
         });
         continue;
       }
@@ -1973,6 +2622,35 @@ function parseBlockLines(
       if (parsedMedia) {
         nodes.push(parsedMedia);
       }
+      i += 1;
+      continue;
+    }
+
+    // :::composer [key=...] [target=session|new|sync|action] [model=true] [placeholder="..."] [-> action|[id]]
+    const composerMatch = /^:::composer\b(.*)$/i.exec(trimmed);
+    if (composerMatch) {
+      flushMd();
+      const ctrl = parseComposerDirective(composerMatch[1].trim(), nodes.length + 1);
+      nodes.push({ type: "controls", controls: [ctrl] });
+      i += 1;
+      continue;
+    }
+
+    // :::chat / :::agent-chat [agent=...] [title=...] [height=380] [controls=all|none|false]
+    const chatMatch = /^:::(?:chat|agent-chat)\b(.*)$/i.exec(trimmed);
+    if (chatMatch) {
+      flushMd();
+      nodes.push(parseChatDirective(chatMatch[1].trim()));
+      i += 1;
+      continue;
+    }
+
+    // Single-line :::session / :::agent-picker shorthand
+    const sessionMatch = /^:::(?:session|session-picker|agent-picker)(?:\s+(.*))?$/i.exec(trimmed);
+    if (sessionMatch) {
+      flushMd();
+      const ctrl = parseSessionDirective((sessionMatch[1] ?? "").trim(), nodes.length + 1);
+      nodes.push({ type: "controls", controls: [ctrl] });
       i += 1;
       continue;
     }

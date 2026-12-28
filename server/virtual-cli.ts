@@ -464,6 +464,25 @@ function coerceControlValue(
   }
 }
 
+function assignControlValueToPatch(
+  patch: Record<string, ScalarValue>,
+  key: string,
+  value: ScalarValue,
+  control?: ControlDef,
+): void {
+  patch[key] = value;
+  if (control?.type === "model" && typeof value === "string") {
+    const trimmed = value.trim();
+    const slashIdx = trimmed.indexOf("/");
+    if (slashIdx > 0) {
+      patch[`${key}_provider`] = trimmed.slice(0, slashIdx).trim();
+      patch[`${key}_model`] = trimmed.slice(slashIdx + 1).trim();
+    } else if (trimmed) {
+      patch[`${key}_model`] = trimmed;
+    }
+  }
+}
+
 function buildServerEvalContext(
   panel: PanelFileRecord,
   workspaceDir: string,
@@ -599,6 +618,12 @@ function formatPanelInspect(
           if (c.min !== undefined || c.max !== undefined) {
             meta += `(${c.min ?? ""}..${c.max ?? ""})`;
           }
+        } else if (c.type === "model") {
+          meta += c.modelConfig?.bindSession ? "(session)" : "(provider/model)";
+        } else if (c.type === "composer") {
+          meta += `(target=${c.composerConfig?.target ?? "session"})`;
+        } else if (c.type === "session") {
+          meta += c.sessionConfig?.multi ? "(multi)" : `(group=${c.sessionConfig?.groupBy ?? "status"})`;
         }
         lines.push(`  --${c.key} [${meta}] = ${JSON.stringify(val)}  # ${c.label}`);
       }
@@ -1417,7 +1442,7 @@ async function executeVirtualCliInner(
       if (!coerced.ok) {
         return { ok: false, text: coerced.error };
       }
-      patch[key] = coerced.value;
+      assignControlValueToPatch(patch, key, coerced.value, control);
     }
 
     const keys = Object.keys(patch);
@@ -1820,7 +1845,7 @@ async function executeVirtualCliInner(
       if (!coerced.ok) {
         return { ok: false, text: coerced.error };
       }
-      appliedOverrides[key] = coerced.value;
+      assignControlValueToPatch(appliedOverrides, key, coerced.value, control);
     }
     if (Object.keys(appliedOverrides).length > 0) {
       input.hub.patchState(bucketSessionKey, panel.id, appliedOverrides);

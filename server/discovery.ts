@@ -128,6 +128,69 @@ async function scanDirForPanels(
   return results;
 }
 
+export interface PanelFileMeta {
+  name: string;
+  relativePath: string;
+  path: string;
+}
+
+async function scanDirForPanelMetas(
+  dir: string,
+  relativePrefix: string,
+  seen: Set<string>,
+): Promise<PanelFileMeta[]> {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const panelNames = entries
+    .filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && isPanelFilename(entry.name))
+    .map((entry) => entry.name)
+    .sort((a, b) => a.localeCompare(b));
+
+  const results: PanelFileMeta[] = [];
+  for (const filename of panelNames) {
+    const fullPath = path.resolve(dir, filename);
+    if (seen.has(fullPath)) continue;
+    try {
+      const st = await stat(fullPath);
+      if (!st.isFile() || st.size > MAX_PANEL_BYTES) continue;
+      seen.add(fullPath);
+      const relativePath = relativePrefix ? `${relativePrefix}/${filename}` : filename;
+      results.push({
+        name: stripPanelExt(filename),
+        path: fullPath,
+        relativePath,
+      });
+    } catch {
+      // Ignore transient stat errors
+    }
+  }
+  return results;
+}
+
+/** Stat-only project panel discovery (zero file content reads) for low-latency hooks. */
+export async function discoverProjectPanelMetas(workspaceDir: string): Promise<PanelFileMeta[]> {
+  if (!workspaceDir) return [];
+  const root = path.resolve(workspaceDir);
+  const seen = new Set<string>();
+  const candidates: Array<{ dir: string; prefix: string }> = [
+    { dir: root, prefix: "" },
+    { dir: path.join(root, ".paseo"), prefix: ".paseo" },
+    { dir: path.join(root, ".paseo", "panels"), prefix: ".paseo/panels" },
+  ];
+
+  const panels: PanelFileMeta[] = [];
+  for (const item of candidates) {
+    const found = await scanDirForPanelMetas(item.dir, item.prefix, seen);
+    panels.push(...found);
+  }
+  return panels;
+}
+
 export async function discoverProjectPanels(workspaceDir: string): Promise<PanelFileRecord[]> {
   if (!workspaceDir) return [];
   const root = path.resolve(workspaceDir);
@@ -296,6 +359,7 @@ export async function readPanelMedia(input: {
   configuredGlobalDir?: string;
   extraMediaDirs?: string;
   src: string;
+  ifMtimeMs?: number;
 }): Promise<{
   resolvedPath: string;
   fileName: string;
@@ -304,6 +368,8 @@ export async function readPanelMedia(input: {
   sizeBytes: number;
   maxBytes: number;
   tooLarge: boolean;
+  mtimeMs: number;
+  notModified?: boolean;
   dataUrl: string | null;
 }> {
   const trimmed = input.src.trim();
@@ -349,7 +415,29 @@ export async function readPanelMedia(input: {
   }
 
   const fileName = path.basename(resolvedPath);
-  if (st.size > mediaMeta.maxBytes) {
+  const tooLarge = st.size > mediaMeta.maxBytes;
+
+  // Conditional stat-only cache hit: skip disk read & multi-MB Base64 transfer when unchanged
+  if (
+    input.ifMtimeMs !== undefined &&
+    Math.abs(st.mtimeMs - input.ifMtimeMs) < 1 &&
+    !tooLarge
+  ) {
+    return {
+      resolvedPath,
+      fileName,
+      kind: mediaMeta.kind,
+      mimeType: mediaMeta.mimeType,
+      sizeBytes: st.size,
+      maxBytes: mediaMeta.maxBytes,
+      tooLarge: false,
+      mtimeMs: st.mtimeMs,
+      notModified: true,
+      dataUrl: null,
+    };
+  }
+
+  if (tooLarge) {
     return {
       resolvedPath,
       fileName,
@@ -358,6 +446,7 @@ export async function readPanelMedia(input: {
       sizeBytes: st.size,
       maxBytes: mediaMeta.maxBytes,
       tooLarge: true,
+      mtimeMs: st.mtimeMs,
       dataUrl: null,
     };
   }
@@ -371,6 +460,7 @@ export async function readPanelMedia(input: {
     sizeBytes: st.size,
     maxBytes: mediaMeta.maxBytes,
     tooLarge: false,
+    mtimeMs: st.mtimeMs,
     dataUrl: `data:${mediaMeta.mimeType};base64,${buf.toString("base64")}`,
   };
 }
@@ -706,7 +796,9 @@ export function watchAllPanels(
       }
 
       const result = await discoverAllPanels(workspaceDir, configuredGlobal);
-      lastMetaFingerprint = await computeFastPanelsFingerprint(workspaceDir, configuredGlobal);
+      lastMetaFingerprint = result.panels
+        .map((p) => `${p.id}|${p.mtimeMs}|${Buffer.byteLength(p.content, "utf8")}|${p.relativePath}`)
+        .join("\n");
       const fp = fingerprintPanels(result.panels);
       if (force || fp !== lastContentFingerprint) {
         lastContentFingerprint = fp;

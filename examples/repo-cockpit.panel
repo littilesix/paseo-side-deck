@@ -1,0 +1,88 @@
+---
+title: Repo Cockpit
+icon: GitBranch
+description: Live git status, recent commits and a one-click diff review request for the active workspace.
+refresh: 15s
+state:
+  tab: status
+data:
+  branch:
+    sh: git -C "$PASEO_CWD" branch --show-current 2>/dev/null || echo "-"
+    interval: 15s
+  dirty:
+    sh: git -C "$PASEO_CWD" status --porcelain 2>/dev/null | wc -l | tr -d ' '
+    interval: 10s
+  summary:
+    sh: |
+      printf 'Field\tValue\n'
+      printf 'Branch\t%s\n' "$(git -C "$PASEO_CWD" branch --show-current 2>/dev/null || echo -)"
+      printf 'Uncommitted\t%s\n' "$(git -C "$PASEO_CWD" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+      printf 'Commits\t%s\n' "$(git -C "$PASEO_CWD" rev-list --count HEAD 2>/dev/null || echo 0)"
+      printf 'Head\t%s\n' "$(git -C "$PASEO_CWD" log -1 --pretty='%h %s' 2>/dev/null || echo -)"
+    interval: 15s
+  changed:
+    sh: |
+      git -C "$PASEO_CWD" status --porcelain 2>/dev/null | head -n 30 || true
+    interval: 10s
+  commits:
+    sh: |
+      git -C "$PASEO_CWD" log --oneline -n 10 --no-decorate 2>/dev/null || true
+    interval: 30s
+---
+
+:::metrics
+- Branch: {{data.branch}}
+- Uncommitted: {{data.dirty}}
+- Session: {{badge: agent.status}}
+:::
+
+[Status](set: tab=status){primary} [Changes](set: tab=changes) [History](set: tab=history)
+
+:::if state.tab == "status"
+:::output #summary title="Repository" view=table from=data.summary height=150
+[Review my diff][review-diff]{primary} [Draft a commit message][commit-msg]
+:::elif state.tab == "changes"
+:::output #changed title="Changed files" view=text from=data.changed height=200
+[Review my diff][review-diff]{primary}
+:::else
+:::output #commits title="Recent commits" view=text from=data.commits height=200
+:::
+
+:::output #log title="Output" view=text height=140
+
+```actions
+review-diff:
+  tone: primary
+  confirm: Collect the current working diff and ask the active session to review it?
+  steps:
+    - sh: |
+        git -C "$PASEO_CWD" diff --stat
+        git -C "$PASEO_CWD" diff -- . ':!package-lock.json' | head -n 300
+      output: "#log"
+      save: diff_out
+      timeout: 30
+    - when: lastExitCode == 0
+      send(queue): |
+        Please review this working diff and point out bugs, risks and missing tests:
+
+        {{state.diff_out}}
+    - when: lastExitCode == 0
+      timeline: "Diff sent for review | success | Repo Cockpit"
+
+commit-msg:
+  steps:
+    - sh: git -C "$PASEO_CWD" diff --cached --stat
+      output: "#log"
+    - when: lastExitCode == 0
+      send(queue): Suggest a concise conventional commit message for the staged changes.
+```
+
+```presets
+Diff review:
+  desc: Show status tab and prepare a diff review
+  values:
+    tab: status
+History view:
+  values:
+    tab: history
+```

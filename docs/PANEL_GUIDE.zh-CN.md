@@ -37,11 +37,14 @@ data:                      # 异步数据源（由 daemon 执行 shell，输出�
   dirty:
     sh: |
       git status --porcelain 2>/dev/null | wc -l | tr -d ' '
-    interval: 10s          # 覆盖默认 refresh 周期
+    interval: 10s          # 覆盖默认 refresh 周期；设为 manual 则永不自动执行，仅显式 refresh:<key> 时触发
+    eager: false           # 默认 false（懒加载）：仅在当前可见 :::if 子标签与已展开 :::section 内才拉取并轮询
     cwd: ""                # 可选，覆盖执行目录（默认跟随当前会话 cwd）
   now: { sh: "date '+%H:%M:%S'", interval: 5s }   # 行内对象简写同样支持
 ---
 ```
+
+> **自动懒加载与可见性门控**：未激活的 `:::if` 子标签页、尚未展开的 `:::section ... [collapsed]` 折叠区，以及被切走/收起的 Paseo 侧栏标签页，其 `data:` 数据源默认**不执行、不轮询**；切入或展开时才立即懒加载并启动定时刷新，离开即停表。如需某个数据源仅靠按钮手动触发，设 `interval: manual`；如需跨隐藏子标签持续刷新，设 `eager: true`。
 
 ---
 
@@ -173,8 +176,8 @@ SideDeck 实时绑定当前工作区中聚焦的会话（Agent）。**同一个 
 | **`send:` / `send(queue):`** | `[派活](send(queue): 请检查 {{activeFile}})` | 向当前会话发送用户消息（**默认 `queue` 排队**，前端聊天流立刻显示用户气泡并触发回复） |
 | **`send(interrupt):`** | `[打断](send(interrupt): 停下来先改这个){warning, confirm}` | 打断当前进行中的轮次并立即发送 |
 | **`insert:` / `draft:`** | `[插清单](insert: - [ ] 单测\n)` / `[设草稿](draft: ...)` | 向当前会话底部输入框**追加**（`insert`）或**替换**（`draft`）文本并自动聚焦，不自动发送 |
-| **`agent:`** | `[高思考](agent: thinking=high, mode=plan, model=...)` | 修改当前会话的模型 / 模式 / 思考档位 / `meta.<k>=<v>` |
-| **`agent: new`** | `[新会话](agent: new 帮我调研 xxx)` | 在当前工作区新建一个 Agent 会话并打开标签 |
+| **`agent:`** | `[高思考](agent: thinking=high, mode=plan, provider=..., model=...)` | 修改当前会话的模型 / 模式 / 思考档位 / `meta.<k>=<v>`（草稿态支持切 Provider） |
+| **`agent: new`** | `[新会话](agent: provider={{state.llm}}, thinking=high, new 帮我调研 xxx)` | 按指定模型与思考档位在当前工作区新建一个 Agent 会话并打开标签 |
 | **`agent: interrupt`** | `[重载中断](agent: interrupt)` | 重载并中断当前运行中的会话 |
 | **`timeline:`** | `[留痕](timeline: 构建完成 | success | 构建通知)` | 往当前会话聊天流写入一张插件专属卡片（持久保存、**不唤醒 Agent**） |
 | **`open:`** | `[终端](open: terminal npm run dev)` / `[文件](open: file README.md)` / `[Diff](open: diff)` / `[网页](open: url https://paseo.sh)` | 在工作区打开新终端并可选执行命令、打开文件（`.panel` 文件自动以 Source 模式在主区打开）、打开 Diff 或外部链接 |
@@ -230,13 +233,14 @@ smart-review:
 
 ---
 
-## 6. 表单控件（`:::controls`）
+## 6. 表单控件（`:::controls`）与 Paseo 原生控件
 
-每个控件自动绑定到 `state.<key>`，支持条件显隐 `when(表达式)` 和值变化即时回调 `-> 动作`：
+每个控件自动绑定到 `state.<key>`，支持条件显隐 `when(表达式)` 和值变化/提交即时回调 `-> 动作` 或 `-> [命名动作ID]`：
 
 ```markdown
 :::controls
 - key "中文标签": 类型(参数) = 默认值 when(条件表达式) -> 变更动作
+- key "中文标签": 类型(参数) -> [命名动作ID]
 :::
 ```
 
@@ -250,6 +254,34 @@ smart-review:
 | `list` | — | `- file "文件": list(ls -1 "$PASEO_CWD")` | 执行命令动态生成选项；输出每行支持 `value` 或 `value\|显示名`，带独立刷新按钮 |
 | `toggle` | `bool`, `switch` | `- strict: toggle(严格模式) = true`<br>`- flag "详细": toggle(--verbose \| ) = true` | 传标签时存布尔 `true/false`；含 `\|` 时存 `开值`/`关值` 字符串 |
 | `range` | `slider` | `- vol "音量": range(0..100, step=5) = 60` | 滑块 + 步进按钮（也兼容 `0\|100\|5`） |
+| `model` | `model-picker`, `llm` | `- llm "选择模型": model(thinking=true, mode=false)`<br>`- cur "当前会话模型": model(bind=session, mode=true)` | **Paseo 原生样式模型选择器**：带 Provider 图标、搜索、Agent Profiles 快捷项、按 Provider 分组与折叠、上下文长度徽章，以及内联思考深度/模式胶囊。默认写入 `state.<key>`（`provider/model`）及 `<key>_provider` / `<key>_model` / `<key>_thinking` / `<key>_mode`；传 `bind=session` 直接读写当前活跃会话 |
+| `composer` | `chat-input`, `prompt-box` | `- ask "发给会话": composer(target=session, model=true, placeholder="输入消息...")`<br>`- spawn "新建会话": composer(target=new, model=true, mode=true, send="发起")`<br>`- job "自定义提交": composer(target=action, modelKey=llm) -> [run-job]` | **Paseo 原生样式聊天输入框**：圆角多行输入框、Web 端 `⌘/Ctrl+Enter` 发送、底部内嵌模型/思考/模式工具栏、会话运行中自动显示「排队/打断」切换与「停止」按钮。支持 `target=session`（发当前会话）、`target=new`（按所选模型新建会话）、`target=sync`（与主聊天框双向实时同步）、`target=action`（触发自定义 `sh:` 或 `[actionId]`） |
+| `session` | `session-picker`, `agent-picker`, `agent-select` | `- target "目标会话": session(group=status, show=all)`<br>`- batch "批量会话": session(group=project, multi=true, inline=true, height=240)` | **Paseo 原生双层会话选择器**：第一层完整复刻 Paseo 原生筛选器（分组 / 标题 / 显示 / 主机 / 项目 / 标签 / 显示后台工作区）；第二层按第一层条件实时分组筛选并选择具体会话（支持搜索、选当前会话、单选/多选、弹窗或内联列表）。自动写入 `state.<key>`（会话 ID）及 `<key>_title` / `<key>_host` / `<key>_workspace` / `<key>_workspace_name` / `<key>_project` / `<key>_provider` / `<key>_model` / `<key>_status` / `<key>_cwd` / `<key>_filter` |
+
+`model(...)` 常用参数：`bind=session`（或 `session`）、`providers=codex|claude|pi`（限定可选 Provider）、`thinking=true|false`（默认 `true`）、`mode=true|false`（默认 `false`）、`profiles=true|false`（默认 `true`）、`placeholder="..."`。
+
+`composer(...)` 常用参数：`target=session|new|sync|action`、`behavior=queue|interrupt`、`model=true|false`（默认 `true`）、`modelKey=<key>`（联动外部 `model(...)` 控件）、`providers=...`、`thinking=true|false`、`mode=true|false`、`clear=true|false`、`send="按钮文案"`、`height=N`、`placeholder="..."`。
+
+`session(...)` 常用参数：`group=status|project|host|workspace|none`（默认 `status`）、`title=title|workspace|model|path`、`show=all|active|running|attention|idle`、`closed=true|false`、`host=all|current|<主机ID>`、`project=all|current|<项目ID或名称>`、`labels=tag1|tag2`、`background=true|false`（显示后台工作区）、`multi=true|false`（多选）、`inline=true|false`（第二层直接内联展开列表）、`height=N`、`open=true|false`（选中时直接打开会话标签）、`placeholder="..."`。
+
+### 单行简写：`:::session`、`:::composer` 与内嵌原生聊天流（`:::chat`）
+
+均为**单行指令**（不要额外写闭合 `:::`）：
+
+```markdown
+:::session key=picked title="选择会话" group=status show=all
+:::session key=workers title="多选子会话" group=project multi=true inline=true height=240
+
+:::composer key=quick title="快速对话" target=session model=true placeholder="直接给当前会话发消息..."
+:::composer key=new_chat title="按指定模型开新会话" target=new model=true mode=true send="新建"
+:::composer key=prompt title="自定义执行" target=action modelKey=llm placeholder="输入任务..." -> [run-task]
+
+:::chat title="当前会话内嵌视图" height=380 composer=all
+:::chat agent="{{state.picked}}" host="{{state.picked_host}}" title="{{state.picked_title || '选中会话'}}" height=340 composer=none
+:::chat title="只读消息流" height=300 composer=hidden
+```
+
+- `:::chat`（别名 `:::agent-chat`）直接嵌入 Paseo 宿主原生的 `<AgentChat />` 完整聊天窗口（含消息流与原生输入框，支持通过 `host="{{state.picked_host}}"` 跨主机嵌入），右上角支持一键「在主区打开」。`composer=all`（默认）显示完整原生输入框、`composer=none` 隐藏模型工具栏、`composer=hidden`（或 `false`）隐藏底部输入框。
 
 ---
 

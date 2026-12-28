@@ -76,6 +76,10 @@ export const runtimeMutationSchema = z.discriminatedUnion("op", [
     value: z.string(),
   }),
   z.object({
+    op: z.literal("patch-data"),
+    patch: z.record(z.string(), z.string()),
+  }),
+  z.object({
     op: z.literal("set-output"),
     outputId: z.string(),
     channel: outputChannelStateSchema,
@@ -207,6 +211,7 @@ export const readPanelMediaRpc = defineRpc({
     baseDir: z.string(),
     workspaceDir: z.string(),
     src: z.string(),
+    ifMtimeMs: z.number().optional(),
   }),
   output: z.object({
     resolvedPath: z.string(),
@@ -216,6 +221,8 @@ export const readPanelMediaRpc = defineRpc({
     sizeBytes: z.number(),
     maxBytes: z.number(),
     tooLarge: z.boolean(),
+    mtimeMs: z.number().optional(),
+    notModified: z.boolean().optional(),
     dataUrl: z.string().nullable(),
   }),
 });
@@ -272,6 +279,7 @@ export const runShellRpc = defineRpc({
     cwd: z.string(),
     env: z.record(z.string(), z.string()),
     timeoutMs: z.number().int().positive().max(3_600_000).optional(),
+    pollSessionKey: z.string().optional(),
   }),
   output: z.object({
     stdout: z.string(),
@@ -348,6 +356,7 @@ export const watchRuntimeSub = defineSubscription({
   name: "panels.runtime-watch",
   input: z.object({
     sessionKey: z.string(),
+    clientId: z.string().optional(),
   }),
   event: z.object({
     sessionKey: z.string(),
@@ -364,6 +373,7 @@ export const mutateRuntimeRpc = defineRpc({
     sessionKey: z.string(),
     panelId: z.string(),
     mutation: runtimeMutationSchema,
+    clientId: z.string().optional(),
   }),
   output: z.object({
     ok: z.boolean(),

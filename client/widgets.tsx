@@ -1,4 +1,9 @@
-import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
+import type {
+  PluginClientContext,
+  PluginPaseoApi,
+  PluginSurfaceProps,
+  PluginWorkspaceLayout,
+} from "@getpaseo/plugin/client";
 
 type PluginTheme = PluginSurfaceProps["theme"];
 import {
@@ -59,6 +64,13 @@ import type {
   PanelNode,
 } from "../shared/panel-parser";
 import type { SideDeckTranslate } from "./messages";
+import {
+  type ActiveSessionInfo,
+  EmbeddedAgentChatBlock,
+  ModelSelectorControl,
+  NativeComposerWidget,
+} from "./paseo-native-widgets";
+import { SessionPickerControl } from "./session-picker";
 import { type OutputChannelState, runtimeStore, type SessionPanelRuntime } from "./runtime-store";
 
 const MONO_FONT = Platform.select({ ios: "Menlo", default: "monospace" });
@@ -72,9 +84,16 @@ export interface WidgetRenderEnv {
   compact: boolean;
   bucketKey: string;
   panelDir: string;
+  workspaceId: string;
   workspaceDir: string;
   ctx: RuntimeEvalContext;
   runtime: SessionPanelRuntime;
+  paseo: PluginPaseoApi;
+  workspaceLayout: PluginWorkspaceLayout;
+  activeAgent: ActiveSessionInfo | null;
+  getComposers: PluginClientContext["composers"];
+  sectionCollapsed: Readonly<Record<string, boolean>>;
+  onToggleSection: (pathKey: string, nextCollapsed: boolean) => void;
   t: SideDeckTranslate;
   onTriggerButton: (btn: ButtonDef, buttonKey: string) => void;
   onRunSteps: (actionKey: string, steps: ActionStep[]) => void;
@@ -1066,7 +1085,9 @@ function ControlsBlock({ controls, env }: { controls: ControlDef[]; env: WidgetR
 
   const updateValue = (ctrl: ControlDef, nextVal: string | number | boolean) => {
     runtimeStore.setStateValue(bucketKey, ctrl.key, nextVal);
-    if (ctrl.onChange) {
+    if (ctrl.onChangeActionRef) {
+      env.onRunNamedAction(ctrl.onChangeActionRef);
+    } else if (ctrl.onChange) {
       onRunSteps(`ctrl:${ctrl.key}`, [ctrl.onChange]);
     }
   };
@@ -1152,6 +1173,93 @@ function ControlsBlock({ controls, env }: { controls: ControlDef[]; env: WidgetR
               control={ctrl}
               value={strVal}
               onChange={(next) => updateValue(ctrl, next)}
+              env={env}
+            />
+          );
+        }
+
+        if (ctrl.type === "model") {
+          const thinkingVal = formatEvalValue(ctx.state[`${ctrl.key}_thinking`] ?? "");
+          const modeVal = formatEvalValue(ctx.state[`${ctrl.key}_mode`] ?? "");
+          return (
+            <ModelSelectorControl
+              key={ctrl.key}
+              controlKey={ctrl.key}
+              label={ctrl.label}
+              placeholder={ctrl.placeholder}
+              config={
+                ctrl.modelConfig ?? {
+                  bindSession: false,
+                  showThinking: true,
+                  showMode: false,
+                  showProfiles: true,
+                }
+              }
+              value={strVal}
+              thinkingValue={thinkingVal}
+              modeValue={modeVal}
+              onSelectChange={() => {
+                if (ctrl.onChangeActionRef) {
+                  env.onRunNamedAction(ctrl.onChangeActionRef);
+                } else if (ctrl.onChange) {
+                  onRunSteps(`ctrl:${ctrl.key}`, [ctrl.onChange]);
+                }
+              }}
+              env={env}
+            />
+          );
+        }
+
+        if (ctrl.type === "composer") {
+          return (
+            <NativeComposerWidget
+              key={ctrl.key}
+              control={ctrl}
+              config={
+                ctrl.composerConfig ?? {
+                  target: "session",
+                  behavior: "queue",
+                  showModel: true,
+                  showThinking: true,
+                  showMode: false,
+                  clearOnSubmit: true,
+                }
+              }
+              value={strVal}
+              env={env}
+            />
+          );
+        }
+
+        if (ctrl.type === "session") {
+          const filterJson = formatEvalValue(ctx.state[`${ctrl.key}_filter`] ?? "");
+          return (
+            <SessionPickerControl
+              key={ctrl.key}
+              controlKey={ctrl.key}
+              label={ctrl.label}
+              placeholder={ctrl.placeholder}
+              config={
+                ctrl.sessionConfig ?? {
+                  groupBy: "status",
+                  titleMode: "title",
+                  show: "all",
+                  showClosed: false,
+                  showBackground: false,
+                  multi: false,
+                  inline: false,
+                  openOnSelect: false,
+                }
+              }
+              value={strVal}
+              filterJson={filterJson}
+              onSelectChange={() => {
+                if (ctrl.onChangeActionRef) {
+                  env.onRunNamedAction(ctrl.onChangeActionRef);
+                } else if (ctrl.onChange) {
+                  onRunSteps(`ctrl:${ctrl.key}`, [ctrl.onChange]);
+                }
+              }}
               env={env}
             />
           );
@@ -1301,8 +1409,8 @@ function SectionBlock({
   pathKey: string;
   env: WidgetRenderEnv;
 }) {
-  const [collapsed, setCollapsed] = useState(defaultCollapsed);
-  const { theme, ctx } = env;
+  const { theme, ctx, sectionCollapsed, onToggleSection } = env;
+  const collapsed = sectionCollapsed[pathKey] ?? defaultCollapsed;
   const displayTitle = interpolateTemplate(title, ctx);
 
   if (variant === "card") {
@@ -1345,7 +1453,7 @@ function SectionBlock({
     >
       <Pressable
         accessibilityRole="button"
-        onPress={() => setCollapsed((c) => !c)}
+        onPress={() => onToggleSection(pathKey, !collapsed)}
         style={{
           flexDirection: "row",
           alignItems: "center",
@@ -1877,6 +1985,7 @@ type ResolvedMediaState =
       kind: MediaKind;
       mimeType?: string;
       sizeBytes?: number;
+      mtimeMs?: number;
       isRemote: boolean;
       isSvg: boolean;
     };
@@ -1973,8 +2082,9 @@ function useResolvedMedia(
     }
 
     const cached = getMediaCache(cacheKey);
-    if (cached && cached.status === "ready") {
-      setState(cached);
+    const cachedReady = cached && cached.status === "ready" ? cached : undefined;
+    if (cachedReady) {
+      setState(cachedReady);
     } else {
       setState({ status: "loading" });
     }
@@ -1985,9 +2095,13 @@ function useResolvedMedia(
         baseDir: env.panelDir,
         workspaceDir: env.workspaceDir,
         src: trimmed,
+        ...(cachedReady?.mtimeMs !== undefined ? { ifMtimeMs: cachedReady.mtimeMs } : {}),
       })
       .then((res) => {
         if (cancelled) return;
+        if (res.notModified && cachedReady) {
+          return;
+        }
         if (res.tooLarge || !res.dataUrl) {
           const next: ResolvedMediaState = {
             status: "too-large",
@@ -2009,6 +2123,7 @@ function useResolvedMedia(
           kind: preferredKind === "auto" ? res.kind : preferredKind,
           mimeType: res.mimeType,
           sizeBytes: res.sizeBytes,
+          mtimeMs: res.mtimeMs,
           isRemote: false,
           isSvg: isSvgSource(res.resolvedPath, res.mimeType),
         };
@@ -2950,6 +3065,19 @@ export function PanelNodeList({
             );
           case "media":
             return <MediaBlock key={key} node={node} env={env} />;
+          case "chat":
+            return (
+              <EmbeddedAgentChatBlock
+                key={key}
+                agentExpr={node.agentExpr}
+                hostExpr={node.hostExpr}
+                title={node.title}
+                height={node.height}
+                composerControls={node.composerControls}
+                placeholder={node.placeholder}
+                env={env}
+              />
+            );
           case "html-frame":
             return (
               <HtmlFrameWidget

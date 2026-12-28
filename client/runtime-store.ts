@@ -53,7 +53,14 @@ export type RemoteRuntimeMutator = (
   sessionKey: string,
   panelId: string,
   mutation: RuntimeMutation,
+  clientId: string,
 ) => void;
+
+const RUNTIME_CLIENT_ID = `sd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+export function getRuntimeClientId(): string {
+  return RUNTIME_CLIENT_ID;
+}
 
 function shallowRecordEqual<T>(
   a: Record<string, T>,
@@ -127,7 +134,9 @@ class SideDeckRuntimeStore {
   private dirtyLocalBuckets = new Set<string>();
   private remoteMutator: RemoteRuntimeMutator | null = null;
   private pendingStateSync = new Map<string, { patch: Record<string, ScalarValue>; timer: ReturnType<typeof setTimeout> }>();
+  private pendingDataSync = new Map<string, { patch: Record<string, string>; timer: ReturnType<typeof setTimeout> }>();
   private pendingOutputSync = new Map<string, ReturnType<typeof setTimeout>>();
+  private pendingCoalescedNotify: ReturnType<typeof setTimeout> | null = null;
 
   setRemoteMutator(mutator: RemoteRuntimeMutator | null): void {
     this.remoteMutator = mutator;
@@ -138,7 +147,7 @@ class SideDeckRuntimeStore {
     const parts = splitBucketKey(bucketKey);
     if (!parts) return;
     try {
-      this.remoteMutator(parts.sessionKey, parts.panelId, mutation);
+      this.remoteMutator(parts.sessionKey, parts.panelId, mutation, RUNTIME_CLIENT_ID);
     } catch {
       // ignore transient sync failure
     }
@@ -157,6 +166,21 @@ class SideDeckRuntimeStore {
       this.emitRemote(bucketKey, { op: "patch-state", patch: pendingPatch });
     }, 60);
     this.pendingStateSync.set(bucketKey, { patch: pendingPatch, timer });
+  }
+
+  private scheduleDataSync(bucketKey: string, patch: Record<string, string>): void {
+    if (!this.remoteMutator) return;
+    const existing = this.pendingDataSync.get(bucketKey);
+    if (existing) {
+      Object.assign(existing.patch, patch);
+      return;
+    }
+    const pendingPatch = { ...patch };
+    const timer = setTimeout(() => {
+      this.pendingDataSync.delete(bucketKey);
+      this.emitRemote(bucketKey, { op: "patch-data", patch: pendingPatch });
+    }, 45);
+    this.pendingDataSync.set(bucketKey, { patch: pendingPatch, timer });
   }
 
   private scheduleOutputSync(bucketKey: string, outputId: string, immediate = false): void {
@@ -186,9 +210,24 @@ class SideDeckRuntimeStore {
   }
 
   private notify() {
+    if (this.pendingCoalescedNotify) {
+      clearTimeout(this.pendingCoalescedNotify);
+      this.pendingCoalescedNotify = null;
+    }
     for (const listener of this.listeners) {
       listener();
     }
+  }
+
+  /** Coalesces rapid bursts (streaming stdout chunks, parallel data: finishes) to ~30fps. */
+  private scheduleCoalescedNotify() {
+    if (this.pendingCoalescedNotify) return;
+    this.pendingCoalescedNotify = setTimeout(() => {
+      this.pendingCoalescedNotify = null;
+      for (const listener of this.listeners) {
+        listener();
+      }
+    }, 32);
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -421,6 +460,11 @@ class SideDeckRuntimeStore {
   }
 
   setDataLoading(bucketKey: string, key: string, loading: boolean): void {
+    this.setDataLoadingBatch(bucketKey, [key], loading);
+  }
+
+  setDataLoadingBatch(bucketKey: string, keys: readonly string[], loading: boolean): void {
+    if (keys.length === 0) return;
     const cur = this.buckets.get(bucketKey) ?? {
       ...EMPTY_RUNTIME,
       state: {},
@@ -429,10 +473,18 @@ class SideDeckRuntimeStore {
       outputs: {},
       runningActions: {},
     };
-    if (Boolean(cur.dataLoading[key]) === loading) return;
+    let changed = false;
+    const nextLoading = { ...cur.dataLoading };
+    for (const key of keys) {
+      if (Boolean(nextLoading[key]) !== loading) {
+        nextLoading[key] = loading;
+        changed = true;
+      }
+    }
+    if (!changed) return;
     this.buckets.set(bucketKey, {
       ...cur,
-      dataLoading: { ...cur.dataLoading, [key]: loading },
+      dataLoading: nextLoading,
     });
     this.notify();
   }
@@ -453,9 +505,9 @@ class SideDeckRuntimeStore {
       data: dataChanged ? { ...cur.data, [key]: value } : cur.data,
       dataLoading: { ...cur.dataLoading, [key]: false },
     });
-    this.notify();
+    this.scheduleCoalescedNotify();
     if (dataChanged) {
-      this.emitRemote(bucketKey, { op: "set-data", key, value });
+      this.scheduleDataSync(bucketKey, { [key]: value });
     }
   }
 
@@ -561,7 +613,7 @@ class SideDeckRuntimeStore {
         },
       },
     });
-    this.notify();
+    this.scheduleCoalescedNotify();
     this.scheduleOutputSync(bucketKey, outputId, false);
   }
 
@@ -636,6 +688,14 @@ class SideDeckRuntimeStore {
       clearTimeout(entry.timer);
     }
     this.pendingStateSync.clear();
+    for (const entry of this.pendingDataSync.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.pendingDataSync.clear();
+    if (this.pendingCoalescedNotify) {
+      clearTimeout(this.pendingCoalescedNotify);
+      this.pendingCoalescedNotify = null;
+    }
     for (const timer of this.pendingOutputSync.values()) {
       clearTimeout(timer);
     }

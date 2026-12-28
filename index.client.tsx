@@ -17,9 +17,9 @@ import {
 
 export default function contribute(client: PluginClientContext) {
   // Mirror local frontend state/output mutations up to the daemon Runtime Hub
-  runtimeStore.setRemoteMutator((sessionKey, panelId, mutation) => {
+  runtimeStore.setRemoteMutator((sessionKey, panelId, mutation, clientId) => {
     void client
-      .rpc(mutateRuntimeRpc, { sessionKey, panelId, mutation })
+      .rpc(mutateRuntimeRpc, { sessionKey, panelId, mutation, clientId })
       .catch(() => {});
   });
 

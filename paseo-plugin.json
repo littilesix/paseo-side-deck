@@ -1,14 +1,18 @@
 {
   "id": "side-deck",
   "name": "SideDeck",
-  "description": "Markdown-superset (.panel) control decks in the Explorer sidebar with live session runtime",
+  "description": "Turn Markdown into a live sidebar control deck for Paseo: buttons, model picker, chat, and metrics in one .panel file.",
   "icon": "assets/icon.png",
-  "media": ["assets/screenshot-en.png"],
+  "media": [
+    "assets/screenshot-en.png"
+  ],
   "translations": {
     "zh-CN": {
       "name": "SideDeck 侧栏控制台",
-      "description": "在 Explorer 侧栏渲染支持会话运行时态的 Markdown 超集 (.panel) 交互式控制台",
-      "media": ["assets/screenshot-zh-CN.png"]
+      "description": "把 Markdown 变成 Paseo 侧栏里的实时控制台：按钮、模型切换、对话和数据面板，全写在一个 .panel 文件里。",
+      "media": [
+        "assets/screenshot-zh-CN.png"
+      ]
     }
   },
   "requirements": {

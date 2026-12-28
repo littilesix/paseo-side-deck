@@ -35,11 +35,14 @@ data:                      # Live shell data sources -> {{data.<key>}} (supports
   dirty:
     sh: |
       git status --porcelain 2>/dev/null | wc -l | tr -d ' '
-    interval: 10s          # Overrides global refresh; use `manual` to disable polling for one key
+    interval: 10s          # Overrides global refresh; use `manual` to never auto-run (only via `refresh: <key>`)
+    eager: false           # Default false (lazy): only runs/ticks while visible in active :::if tab & expanded :::section
     cwd: ""                # Optional override (defaults to active session cwd)
   now: { sh: "date '+%H:%M:%S'", interval: 5s }
 ---
 ```
+
+> **Automatic lazy loading & visibility gating**: `data:` sources only fetch and tick while the SideDeck tab/Explorer is visible AND referenced by the currently active `:::if` branch or an expanded `:::section`. Inactive tabs, collapsed `[collapsed]` sections, and hidden Explorer tabs do zero background polling until opened; switching back refreshes stale sources automatically. Set `interval: manual` to disable auto-loading altogether, or `eager: true` to keep a source ticking across hidden in-panel tabs.
 
 ---
 
@@ -122,7 +125,7 @@ A line containing only buttons renders as a wrapping horizontal button row. Stan
 | **`send:` / `send(queue):`** | `[Review](send(queue): Check {{activeFile}})` | Sends a user message to the active session (queues cleanly if busy) |
 | **`send(interrupt):`** | `[Stop & Fix](send(interrupt): Focus on build){warning, confirm}` | Interrupts an active turn and sends immediately |
 | **`insert:` / `draft:`** | `[Checklist](insert: - [ ] Tests\n)` | Inserts at cursor (`insert`) or replaces draft (`draft`) and focuses the composer |
-| **`agent:`** | `[High](agent: thinking=high, mode=plan, model=...)` | Updates model, mode, thinking level, or `meta.<k>=<v>`; also supports `agent: new <prompt>` and `agent: interrupt` |
+| **`agent:`** | `[High](agent: thinking=high, mode=plan, provider=..., model=...)` | Updates provider (draft), model, mode, thinking level, or `meta.<k>=<v>`; also supports `agent: provider=..., thinking=high, new <prompt>` and `agent: interrupt` |
 | **`timeline:`** | `[Note](timeline: Build OK \| success \| Build)` | Appends a styled plugin card to the session timeline without waking the agent |
 | **`open:`** | `[Term](open: terminal npm run dev)` / `[Diff](open: diff)` / `[File](open: file README.md)` / `[Web](open: url https://paseo.sh)` | Opens a terminal, working diff, file (`.panel` opens in Source mode in the main pane), or external URL |
 | **`set:`** | `[Preset](set: mode=fast, strict=false)` | Updates one or more `state` values |
@@ -165,11 +168,12 @@ Multiline `|` / `|-` / `>` blocks automatically detect indentation from the firs
 
 ---
 
-## 6. Form Controls (`:::controls`)
+## 6. Form Controls (`:::controls`) & Paseo-Native Controls
 
 ```markdown
 :::controls
 - key "Label": type(args) = default when(condition) -> onChangeAction
+- key "Label": type(args) -> [namedActionId]
 :::
 ```
 
@@ -178,6 +182,42 @@ Multiline `|` / `|-` / `>` blocks automatically detect indentation from the firs
 - `list(shell command)` (each output line supports `value` or `value|Label`, with an inline refresh button)
 - `toggle(Label)` (boolean) or `toggle(--verbose | )` (on/off string values)
 - `range(0..100, step=5)` (`slider`, also accepts `0|100|5`)
+- **`model(...)`** (aliases: `model-picker`, `llm`): Paseo-native model selector with provider icons, searchable provider-grouped picker, Paseo Agent Profiles quick-picks, context window badges, and inline Reasoning Effort (`thinking`) + Mode pills.
+  - Standalone state mode (default): writes `"provider/model"` to `state.<key>`, plus companion keys `state.<key>_provider`, `state.<key>_model`, `state.<key>_thinking`, `state.<key>_mode` (and `SIDEDECK_<KEY>_*` env vars).
+  - Live session mode (`bind=session`): reads and updates the focused Paseo session's model, reasoning effort, and mode directly via Paseo's composer API.
+  - Options inside `model(...)`: `bind=session` (or `session`), `providers=codex|claude|pi`, `thinking=true|false`, `mode=true|false`, `profiles=true|false`, `placeholder="..."`.
+- **`composer(...)`** (aliases: `chat-input`, `prompt-box`): Paseo-native rounded chat input box with multiline editor, `⌘/Ctrl+Enter` submit on web, embedded model/thinking/mode toolbar, Queue/Interrupt toggle + Stop button while busy, and accent Send button.
+  - Target modes:
+    - `target=session` (default): sends directly to the active Paseo session (`behavior=queue|interrupt`).
+    - `target=new`: spawns a new Paseo session with the selected `provider/model` + `thinking` + `mode` and opens its tab (`modelKey=<key>` links to an external `model(...)` control).
+    - `target=sync`: live bidirectional mirror of the active session's main composer input.
+    - `target=action` (auto-selected when `-> ...` is present): triggers an inline action (`-> sh: ...`) or named action (`-> [actionId]`) on submit.
+  - Options: `target=session|new|sync|action`, `behavior=queue|interrupt`, `model=true|false`, `modelKey=<key>`, `providers=...`, `thinking=true|false`, `mode=true|false`, `clear=true|false`, `send="Label"`, `height=N`, `placeholder="..."`.
+
+- **`session(...)`** (aliases: `session-picker`, `agent-picker`, `agent-select`): Paseo-native **two-layer session picker**:
+  - **Layer 1 (Filter Menu)**: Mirrors Paseo's native sidebar filter (`Group` = Status/Project/Host/Workspace/None, `Title` = Title/Workspace/Model/Directory, `Show` = All/Active/Running/Needs attention/Idle + Closed toggle, `Host` multi-select with live online indicators, `Project` multi-select with project icons, `Labels` multi-select across workspaces & agents, and `Show background workspaces` toggle).
+  - **Layer 2 (Session Selector)**: Pick concrete session(s) from the Layer 1 filtered & grouped results, with search, "Current session" shortcut, live status dot + provider icon, and optional inline scrollable list (`inline=true`).
+  - Writes `state.<key>` (agent ID, or comma-separated IDs when `multi=true`), plus companion keys `<key>_title`, `<key>_host`, `<key>_workspace`, `<key>_workspace_name`, `<key>_project`, `<key>_provider`, `<key>_model`, `<key>_status`, `<key>_cwd`, and `<key>_filter` (JSON filter state persisted across reloads and presets).
+  - Options: `group=status|project|host|workspace|none`, `title=title|workspace|model|path`, `show=all|active|running|attention|idle`, `closed=true|false`, `host=all|current|<id>`, `project=all|current|<id|name>`, `labels=a|b`, `background=true|false`, `multi=true|false`, `inline=true|false`, `height=N`, `open=true|false`, `placeholder="..."`.
+
+### Single-Line Shorthands: `:::session`, `:::composer` & Embedded Live Chat (`:::chat`)
+
+All three are **single-line** directives (do not add a closing `:::`):
+
+```markdown
+:::session key=picked title="Target Session" group=status show=all
+:::session key=workers title="Batch Sessions" group=project multi=true inline=true height=240
+
+:::composer key=prompt title="Quick Prompt" target=session model=true placeholder="Ask active session..."
+:::composer key=spawn title="New Specialist Session" target=new model=true mode=true send="Launch"
+:::composer key=cmd title="Custom AI Runner" target=action modelKey=llm placeholder="Task..." -> [run-task]
+
+:::chat title="Live Session" height=380 composer=all
+:::chat agent="{{state.picked}}" host="{{state.picked_host}}" title="{{state.picked_title || 'Picked Chat'}}" height=340 composer=none
+:::chat title="Read-only Transcript" height=300 composer=hidden
+```
+
+- `:::chat` (alias `:::agent-chat`) embeds Paseo's literal `<AgentChat />` surface (live transcript + native composer, optionally targeting a remote host via `host="{{state.picked_host}}"`) inside a sidebar card with an **Open in main pane** button. `composer=all` (default) shows the full native composer, `composer=none` hides toolbar pickers, and `composer=hidden` (or `composer=false`) hides the composer.
 
 ---
 

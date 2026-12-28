@@ -21,6 +21,7 @@ import {
 } from "../shared/expr";
 import type { ActionStep } from "../shared/panel-parser";
 import type { SideDeckTranslate } from "./messages";
+import { formatProviderModelId } from "./provider-catalog";
 import { runtimeStore } from "./runtime-store";
 
 export interface ActionExecutionEnv {
@@ -228,11 +229,35 @@ async function executeStep(step: ActionStep, execEnv: ActionExecutionEnv): Promi
     case "agent": {
       if (step.newPrompt) {
         const prompt = interpolateTemplate(step.newPrompt, ctx, { unescapeNewlines: true }).trim();
-        const provider = execEnv.activeAgentProvider ?? "codex";
+        const rawProvider = step.provider
+          ? interpolateTemplate(step.provider, ctx).trim()
+          : (execEnv.activeAgentProvider ?? "");
+        const rawModel = step.model
+          ? interpolateTemplate(step.model, ctx).trim()
+          : !step.provider
+            ? (execEnv.activeAgentModel ?? "")
+            : "";
+        const thinking = step.thinking ? interpolateTemplate(step.thinking, ctx).trim() : "";
+        const mode = step.mode ? interpolateTemplate(step.mode, ctx).trim() : "";
+
+        let providerModel = "";
+        if (rawProvider && rawProvider.includes("/") && !rawModel) {
+          providerModel = rawProvider;
+        } else if (rawProvider && rawModel) {
+          providerModel = formatProviderModelId(rawProvider, rawModel);
+        } else if (rawProvider) {
+          providerModel = rawProvider;
+        } else if (rawModel && rawModel.includes("/")) {
+          providerModel = rawModel;
+        } else {
+          providerModel = formatProviderModelId("codex", rawModel);
+        }
+
         const created = await execEnv.paseo.workspaces.ref(execEnv.workspaceId).agents.create({
           config: {
-            provider,
-            ...(execEnv.activeAgentModel ? { model: execEnv.activeAgentModel } : {}),
+            provider: providerModel,
+            ...(thinking ? { thinkingOptionId: thinking } : {}),
+            ...(mode ? { modeId: mode } : {}),
           },
           prompt: prompt || undefined,
         });
@@ -262,10 +287,20 @@ async function executeStep(step: ActionStep, execEnv: ActionExecutionEnv): Promi
         return;
       }
       const changed: string[] = [];
-      if (step.model) {
-        const model = interpolateTemplate(step.model, ctx).trim();
-        await execEnv.composer.setModel(model);
-        changed.push(`model=${model}`);
+      let targetProvider = step.provider ? interpolateTemplate(step.provider, ctx).trim() : "";
+      let targetModel = step.model ? interpolateTemplate(step.model, ctx).trim() : "";
+      if (targetProvider && targetProvider.includes("/") && !targetModel) {
+        const slashIdx = targetProvider.indexOf("/");
+        targetModel = targetProvider.slice(slashIdx + 1).trim();
+        targetProvider = targetProvider.slice(0, slashIdx).trim();
+      }
+      if (targetProvider && execEnv.composer.context !== "agent") {
+        await execEnv.composer.setProvider(targetProvider);
+        changed.push(`provider=${targetProvider}`);
+      }
+      if (targetModel) {
+        await execEnv.composer.setModel(targetModel);
+        changed.push(`model=${targetModel}`);
       }
       if (step.mode) {
         const mode = interpolateTemplate(step.mode, ctx).trim();

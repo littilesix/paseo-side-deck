@@ -1,0 +1,73 @@
+---
+title: Prompt Studio
+icon: Wand2
+description: Compose review, fix, test or explain prompts from controls and send them to the active agent.
+refresh: manual
+state:
+  task_type: review
+  scope: diff
+  detail: normal
+  extra: ""
+data:
+  branch:
+    sh: git -C "$PASEO_CWD" branch --show-current 2>/dev/null || echo "-"
+    interval: manual
+---
+
+:::metrics
+- Session: {{badge: agent.status}}
+- Branch: {{data.branch}}
+- Model: {{agent.model || "-"}}
+:::
+
+:::controls
+- task_type "Ask for": select(fix=Find & fix bugs | review=Code review | test=Add tests | explain=Explain the code)
+- scope "Scope": select(diff=Working diff | file=Active file | both=Diff + active file)
+- detail "Detail": select(brief=Brief | normal=Normal | deep=Deep)
+- extra "Extra context (optional)": textarea
+:::
+
+[Send to active agent](send(queue): Please do this in the current workspace: {{state.task_type}}. Target: {{state.scope}}. Detail level: {{state.detail}}. Extra context: {{state.extra || "none"}}.){primary}
+[Insert into composer](insert: Please do this in the current workspace: {{state.task_type}}. Target: {{state.scope}}. Detail level: {{state.detail}}. Extra context: {{state.extra || "none"}}.)
+
+### One-click follow-ups
+
+[Review my diff][review-diff]{primary}
+
+[Explain active file](send(queue): Explain {{activeFile}} in a few short paragraphs.) [Review active file](send(queue): Review {{activeFile}} for bugs, edge cases and missing tests.) [Run checks](send(queue): Run the project's lint, typecheck and tests, then fix anything that fails.)
+
+:::output #sent title="Last prompt" view=text height=90
+
+:::composer key=quick title="Ask the active session" target=session model=false placeholder="Type a quick message..."
+
+```actions
+review-diff:
+  confirm: Send a review request for the working diff?
+  steps:
+    - sh: git -C "$PASEO_CWD" diff --stat
+      output: "#sent"
+    - when: lastExitCode == 0
+      send(queue): |
+        Review the working diff ({{state.detail}} detail):
+        {{lastOutput}}
+```
+
+```presets
+Bug fix:
+  desc: Find and fix bugs in the working diff
+  values:
+    task_type: fix
+    scope: diff
+    detail: normal
+    extra: ""
+Deep code review:
+  values:
+    task_type: review
+    scope: both
+    detail: deep
+Write tests:
+  values:
+    task_type: test
+    scope: diff
+    detail: normal
+```

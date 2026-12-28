@@ -82,11 +82,19 @@ function cloneBucket(bucket: SessionPanelRuntimeSnapshot): SessionPanelRuntimeSn
   };
 }
 
+interface SessionWatcherEntry {
+  onEvent: (ev: RuntimeSessionEvent) => void;
+  clientId?: string;
+}
+
 export class SideDeckRuntimeHub {
   private sessions = new Map<string, SessionHubEntry>();
-  private sessionWatchers = new Map<string, Set<(ev: RuntimeSessionEvent) => void>>();
+  private sessionWatchers = new Map<string, Set<SessionWatcherEntry>>();
+  private sessionEmptyListeners = new Set<(sessionKey: string) => void>();
   private agentActivityWatchers = new Map<string, Set<(ev: AgentActivityEvent) => void>>();
   private pendingBroadcastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  // Tracks an originating clientId to skip redundant echo broadcasts when only that client mutated
+  private pendingExcludeClient = new Map<string, string | null>();
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private persistDelayMs = 0;
   private persistDirty = false;
@@ -312,19 +320,30 @@ export class SideDeckRuntimeHub {
     };
   }
 
-  private emitNow(sessionKey: string): void {
+  private emitNow(sessionKey: string, excludeClientId?: string | null): void {
     const pending = this.pendingBroadcastTimers.get(sessionKey);
     if (pending) {
       clearTimeout(pending);
       this.pendingBroadcastTimers.delete(sessionKey);
     }
+    const effectiveExclude =
+      excludeClientId !== undefined
+        ? excludeClientId
+        : (this.pendingExcludeClient.get(sessionKey) ?? null);
+    this.pendingExcludeClient.delete(sessionKey);
 
     const watchers = this.sessionWatchers.get(sessionKey);
     if (watchers && watchers.size > 0) {
-      const event = this.buildSessionEvent(sessionKey);
-      for (const cb of watchers) {
+      let event: RuntimeSessionEvent | null = null;
+      for (const w of watchers) {
+        if (effectiveExclude && w.clientId === effectiveExclude) {
+          continue;
+        }
+        if (!event) {
+          event = this.buildSessionEvent(sessionKey);
+        }
         try {
-          cb(event);
+          w.onEvent(event);
         } catch {
           // ignore watcher errors
         }
@@ -347,9 +366,22 @@ export class SideDeckRuntimeHub {
     }
   }
 
-  private scheduleEmit(sessionKey: string, immediate = true): void {
+  private mergePendingExclude(sessionKey: string, sourceClientId?: string): string | null {
+    if (!this.pendingExcludeClient.has(sessionKey)) {
+      const val = sourceClientId ?? null;
+      this.pendingExcludeClient.set(sessionKey, val);
+      return val;
+    }
+    const prev = this.pendingExcludeClient.get(sessionKey) ?? null;
+    const next = prev && sourceClientId && prev === sourceClientId ? prev : null;
+    this.pendingExcludeClient.set(sessionKey, next);
+    return next;
+  }
+
+  private scheduleEmit(sessionKey: string, immediate = true, sourceClientId?: string): void {
+    const effectiveExclude = this.mergePendingExclude(sessionKey, sourceClientId);
     if (immediate) {
-      this.emitNow(sessionKey);
+      this.emitNow(sessionKey, effectiveExclude);
       return;
     }
     if (this.pendingBroadcastTimers.has(sessionKey)) return;
@@ -374,6 +406,7 @@ export class SideDeckRuntimeHub {
     sessionKey: string,
     panelId: string,
     defaults: Record<string, ScalarValue>,
+    sourceClientId?: string,
   ): number {
     const session = this.getOrCreateSession(sessionKey);
     const bucket = this.getOrCreateBucket(session, panelId);
@@ -386,7 +419,7 @@ export class SideDeckRuntimeHub {
     }
     if (changed) {
       session.revision += 1;
-      this.scheduleEmit(sessionKey, true);
+      this.scheduleEmit(sessionKey, true, sourceClientId);
       this.schedulePersist();
     }
     return session.revision;
@@ -396,6 +429,7 @@ export class SideDeckRuntimeHub {
     sessionKey: string,
     panelId: string,
     patch: Record<string, ScalarValue>,
+    sourceClientId?: string,
   ): number {
     const session = this.getOrCreateSession(sessionKey);
     const bucket = this.getOrCreateBucket(session, panelId);
@@ -408,20 +442,49 @@ export class SideDeckRuntimeHub {
     }
     if (changed) {
       session.revision += 1;
-      this.scheduleEmit(sessionKey, true);
+      this.scheduleEmit(sessionKey, true, sourceClientId);
       this.schedulePersist();
     }
     return session.revision;
   }
 
-  setData(sessionKey: string, panelId: string, key: string, value: string): number {
+  setData(
+    sessionKey: string,
+    panelId: string,
+    key: string,
+    value: string,
+    sourceClientId?: string,
+  ): number {
     const session = this.getOrCreateSession(sessionKey);
     const bucket = this.getOrCreateBucket(session, panelId);
     if (bucket.data[key] !== value) {
       bucket.data[key] = value;
       session.revision += 1;
-      // Coalesce burst data refreshes (e.g. 11 data: sources completing within ~50ms) into 1 broadcast + relaxed disk write
-      this.scheduleEmit(sessionKey, false);
+      // Coalesce burst data refreshes into 1 broadcast + relaxed disk write
+      this.scheduleEmit(sessionKey, false, sourceClientId);
+      this.schedulePersist(false);
+    }
+    return session.revision;
+  }
+
+  patchData(
+    sessionKey: string,
+    panelId: string,
+    patch: Record<string, string>,
+    sourceClientId?: string,
+  ): number {
+    const session = this.getOrCreateSession(sessionKey);
+    const bucket = this.getOrCreateBucket(session, panelId);
+    let changed = false;
+    for (const [k, v] of Object.entries(patch)) {
+      if (bucket.data[k] !== v) {
+        bucket.data[k] = v;
+        changed = true;
+      }
+    }
+    if (changed) {
+      session.revision += 1;
+      this.scheduleEmit(sessionKey, false, sourceClientId);
       this.schedulePersist(false);
     }
     return session.revision;
@@ -534,13 +597,18 @@ export class SideDeckRuntimeHub {
     return session.revision;
   }
 
-  clearOutput(sessionKey: string, panelId: string, outputId: string): number {
+  clearOutput(
+    sessionKey: string,
+    panelId: string,
+    outputId: string,
+    sourceClientId?: string,
+  ): number {
     const session = this.getOrCreateSession(sessionKey);
     const bucket = this.getOrCreateBucket(session, panelId);
     if (bucket.outputs[outputId]) {
       delete bucket.outputs[outputId];
       session.revision += 1;
-      this.scheduleEmit(sessionKey, true);
+      this.scheduleEmit(sessionKey, true, sourceClientId);
       this.schedulePersist();
     }
     return session.revision;
@@ -551,13 +619,14 @@ export class SideDeckRuntimeHub {
     panelId: string,
     lastOutput: string,
     lastExitCode: number | null,
+    sourceClientId?: string,
   ): number {
     const session = this.getOrCreateSession(sessionKey);
     const bucket = this.getOrCreateBucket(session, panelId);
     bucket.lastOutput = lastOutput;
     bucket.lastExitCode = lastExitCode;
     session.revision += 1;
-    this.scheduleEmit(sessionKey, true);
+    this.scheduleEmit(sessionKey, true, sourceClientId);
     this.schedulePersist();
     return session.revision;
   }
@@ -567,6 +636,7 @@ export class SideDeckRuntimeHub {
     panelId: string,
     actionKey: string,
     running: boolean,
+    sourceClientId?: string,
   ): number {
     const session = this.getOrCreateSession(sessionKey);
     const bucket = this.getOrCreateBucket(session, panelId);
@@ -576,18 +646,25 @@ export class SideDeckRuntimeHub {
       delete bucket.runningActions[actionKey];
     }
     session.revision += 1;
-    this.scheduleEmit(sessionKey, true);
+    this.scheduleEmit(sessionKey, true, sourceClientId);
     return session.revision;
   }
 
-  applyMutation(sessionKey: string, panelId: string, mutation: RuntimeMutation): number {
+  applyMutation(
+    sessionKey: string,
+    panelId: string,
+    mutation: RuntimeMutation,
+    sourceClientId?: string,
+  ): number {
     switch (mutation.op) {
       case "ensure-defaults":
-        return this.ensureDefaults(sessionKey, panelId, mutation.defaults);
+        return this.ensureDefaults(sessionKey, panelId, mutation.defaults, sourceClientId);
       case "patch-state":
-        return this.patchState(sessionKey, panelId, mutation.patch);
+        return this.patchState(sessionKey, panelId, mutation.patch, sourceClientId);
       case "set-data":
-        return this.setData(sessionKey, panelId, mutation.key, mutation.value);
+        return this.setData(sessionKey, panelId, mutation.key, mutation.value, sourceClientId);
+      case "patch-data":
+        return this.patchData(sessionKey, panelId, mutation.patch, sourceClientId);
       case "set-output": {
         const session = this.getOrCreateSession(sessionKey);
         const bucket = this.getOrCreateBucket(session, panelId);
@@ -600,20 +677,21 @@ export class SideDeckRuntimeHub {
           text,
         };
         session.revision += 1;
-        this.scheduleEmit(sessionKey, !mutation.channel.running);
+        this.scheduleEmit(sessionKey, !mutation.channel.running, sourceClientId);
         if (!mutation.channel.running) {
           this.schedulePersist();
         }
         return session.revision;
       }
       case "clear-output":
-        return this.clearOutput(sessionKey, panelId, mutation.outputId);
+        return this.clearOutput(sessionKey, panelId, mutation.outputId, sourceClientId);
       case "set-last-result":
         return this.setLastResult(
           sessionKey,
           panelId,
           mutation.lastOutput,
           mutation.lastExitCode,
+          sourceClientId,
         );
       case "set-action-running":
         return this.setActionRunning(
@@ -621,6 +699,7 @@ export class SideDeckRuntimeHub {
           panelId,
           mutation.actionKey,
           mutation.running,
+          sourceClientId,
         );
     }
   }
@@ -723,13 +802,15 @@ export class SideDeckRuntimeHub {
     sessionKey: string,
     onEvent: (ev: RuntimeSessionEvent) => void,
     signal: AbortSignal,
+    clientId?: string,
   ): () => void {
     let set = this.sessionWatchers.get(sessionKey);
     if (!set) {
       set = new Set();
       this.sessionWatchers.set(sessionKey, set);
     }
-    set.add(onEvent);
+    const entry: SessionWatcherEntry = { onEvent, clientId };
+    set.add(entry);
 
     try {
       onEvent(this.buildSessionEvent(sessionKey));
@@ -739,15 +820,28 @@ export class SideDeckRuntimeHub {
 
     const cleanup = () => {
       const cur = this.sessionWatchers.get(sessionKey);
-      if (cur) {
-        cur.delete(onEvent);
+      if (cur && cur.delete(entry)) {
         if (cur.size === 0) {
           this.sessionWatchers.delete(sessionKey);
+          for (const listener of this.sessionEmptyListeners) {
+            try {
+              listener(sessionKey);
+            } catch {
+              // ignore
+            }
+          }
         }
       }
     };
     signal.addEventListener("abort", cleanup, { once: true });
     return cleanup;
+  }
+
+  onSessionWatchersEmpty(listener: (sessionKey: string) => void): () => void {
+    this.sessionEmptyListeners.add(listener);
+    return () => {
+      this.sessionEmptyListeners.delete(listener);
+    };
   }
 
   watchAgentActivity(
@@ -795,7 +889,9 @@ export class SideDeckRuntimeHub {
       clearTimeout(timer);
     }
     this.pendingBroadcastTimers.clear();
+    this.pendingExcludeClient.clear();
     this.sessionWatchers.clear();
+    this.sessionEmptyListeners.clear();
     this.agentActivityWatchers.clear();
   }
 }

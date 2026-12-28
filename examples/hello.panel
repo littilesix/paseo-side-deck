@@ -1,0 +1,29 @@
+---
+title: Hello SideDeck
+icon: LayoutGrid
+description: Smallest useful SideDeck deck: metrics, a control, a data source and a send button.
+refresh: 10s
+state:
+  who: world
+data:
+  now:
+    sh: date '+%H:%M:%S'
+    interval: 5s
+---
+
+:::metrics
+- Session: {{badge: agent.status}}
+- Server time: {{data.now}}
+- Workspace: {{workspace.name}}
+:::
+
+This deck is a plain Markdown file with a few SideDeck blocks. Edit it and save to see it update instantly.
+
+:::controls
+- who "Say hello to": text
+:::
+
+Hello, **{{state.who}}**! You are looking at `{{panel.name}}` in **{{workspace.name}}**.
+
+[Ask the agent to introduce itself](send(queue): Hello! Please introduce yourself in one sentence.){primary}
+[Insert a prompt](insert: Summarize the current workspace state in 3 bullets.)

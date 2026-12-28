@@ -1,0 +1,32 @@
+---
+title: Model Switchboard
+icon: Cpu
+description: Change the focused session's model, reasoning effort and mode from the sidebar.
+refresh: manual
+---
+
+:::metrics
+- Session: {{badge: agent.status}}
+- Provider: {{agent.provider || "-"}}
+- Model: {{agent.model || "not set"}}
+- Thinking: {{agent.thinking || "-"}}
+- Mode: {{agent.mode || "-"}}
+:::
+
+Pick a model, reasoning effort and mode below. With `bind=session` the change applies to the **focused session** immediately.
+
+:::controls
+- model "Model & thinking": model(bind=session, thinking=true, mode=true, profiles=true)
+:::
+
+### Quick reasoning presets
+
+[Low](agent: thinking=low) [Medium](agent: thinking=medium) [High](agent: thinking=high){primary}
+
+### Quick mode presets
+
+[Plan](agent: mode=plan) [Build](agent: mode=build)
+
+:::tip
+Presets are provider-specific: if a session's provider does not offer a mode, Paseo ignores the change. Use the Paseo-native `model(...)` picker above for the exact list.
+:::

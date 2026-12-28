@@ -25,6 +25,9 @@ function collectStats(nodes, out) {
     } else if (node.type === "controls") {
       out.controls += node.controls.length;
       for (const ctrl of node.controls) {
+        if (ctrl.onChangeActionRef) {
+          out.usedActions.add(ctrl.onChangeActionRef);
+        }
         if (ctrl.onChange?.kind === "sh" && ctrl.onChange.outputId) {
           out.targetOutputs.add(ctrl.onChange.outputId);
         }
@@ -33,6 +36,8 @@ function collectStats(nodes, out) {
       out.definedOutputs.add(node.id);
     } else if (node.type === "media") {
       out.media += 1;
+    } else if (node.type === "chat") {
+      out.chats += 1;
     } else if (node.type === "html-frame") {
       out.htmlFrames += 1;
     } else if (node.type === "conditional") {
@@ -66,6 +71,7 @@ for (const rawFile of files) {
     buttons: 0,
     controls: 0,
     media: 0,
+    chats: 0,
     htmlFrames: 0,
     usedActions: new Set(),
     definedOutputs: new Set(),
@@ -118,6 +124,7 @@ for (const rawFile of files) {
       presets: parsed.presets.length,
       outputs: stats.definedOutputs.size,
       media: stats.media,
+      chats: stats.chats,
       htmlFrames: stats.htmlFrames,
     },
     errors,
@@ -134,7 +141,7 @@ if (jsonMode) {
     if (r.summary) {
       const s = r.summary;
       console.log(
-        `  title=${r.meta?.title ?? "(none)"} data=${s.dataSources} state=${s.stateKeys} controls=${s.controls} buttons=${s.buttons} actions=${s.actions} presets=${s.presets} outputs=${s.outputs} media=${s.media} html=${s.htmlFrames}`,
+        `  title=${r.meta?.title ?? "(none)"} data=${s.dataSources} state=${s.stateKeys} controls=${s.controls} buttons=${s.buttons} actions=${s.actions} presets=${s.presets} outputs=${s.outputs} media=${s.media} chat=${s.chats} html=${s.htmlFrames}`,
       );
     }
     for (const err of r.errors) {

@@ -42,12 +42,14 @@ import {
   watchPanelsSub,
   watchRuntimeSub,
 } from "../shared/contracts";
+import { collectActiveDataKeys } from "../shared/active-data";
 import { buildRuntimeEnv, interpolateTemplate, type RuntimeEvalContext } from "../shared/expr";
 import { type ActionStep, type ButtonDef, parsePanelDocument } from "../shared/panel-parser";
 import { type ActionExecutionEnv, runActionSteps } from "./action-runner";
 import { messages, type SideDeckTranslate } from "./messages";
 import { PresetsModal } from "./presets-modal";
 import {
+  getRuntimeClientId,
   type LocalCachedBucket,
   runtimeStore,
   type SessionPanelRuntime,
@@ -218,6 +220,7 @@ interface SideDeckCanvasProps {
   theme: PluginWorkspacePanelProps["theme"];
   compact: boolean;
   workspaceId: string;
+  tabId?: string;
   panel: PanelFileRecord | null;
   subscribeShell: PluginClientContext["subscribe"];
   getComposers: PluginClientContext["composers"];
@@ -260,6 +263,7 @@ function SideDeckCanvas({
   theme,
   compact,
   workspaceId,
+  tabId,
   panel,
   subscribeShell,
   getComposers,
@@ -378,7 +382,26 @@ function SideDeckCanvas({
       }
     }
 
-    return { focusedAgentId, fallbackAgentId, activeFile };
+    let isTabVisible = true;
+    if (tabId) {
+      const myTab = state.tabs.find((tItem) => tItem.id === tabId);
+      if (myTab) {
+        if (myTab.paneId === null) {
+          isTabVisible = state.focusedTabId === myTab.id || state.explorer.visible;
+        } else {
+          const myPane = state.panes.find((p) => p.id === myTab.paneId);
+          if (!myPane) {
+            isTabVisible = false;
+          } else if (myPane.kind === "explorer") {
+            isTabVisible = state.explorer.visible && myPane.activeTabId === myTab.id;
+          } else {
+            isTabVisible = myPane.activeTabId === myTab.id;
+          }
+        }
+      }
+    }
+
+    return { focusedAgentId, fallbackAgentId, activeFile, isTabVisible };
   });
 
   // Sticky last-focused agent within this workspace so opening a file doesn't lose session binding
@@ -456,7 +479,10 @@ function SideDeckCanvas({
 
   // Sync live runtime state, outputs, and focus requests from the daemon Runtime Hub
   const lastFocusIdRef = useRef<number>(0);
-  const runtimeWatchInput = useMemo(() => ({ sessionKey }), [sessionKey]);
+  const runtimeWatchInput = useMemo(
+    () => ({ sessionKey, clientId: getRuntimeClientId() }),
+    [sessionKey],
+  );
   useSubscription(watchRuntimeSub, runtimeWatchInput, (ev) => {
     runtimeStore.applyServerSessionSnapshot(ev.sessionKey, ev.buckets);
     if (
@@ -491,21 +517,22 @@ function SideDeckCanvas({
   }, [bucketKey, parsedPanel, panel]);
 
   // Debounced L1 mirror of current panel state + lightweight outputs into Paseo `tab.state`
+  // (JSON serialization runs strictly inside the debounce callback, never synchronously per frame)
   useEffect(() => {
     if (!panel || !parsedPanel || !onPersistLocalCacheRef.current) return;
-    const { state: compactState, outputs: compactOutputs, signature } =
-      buildCompactLocalCachePayload(runtime);
-    if (
-      Object.keys(compactState).length === 0 &&
-      Object.keys(compactOutputs).length === 0
-    ) {
-      return;
-    }
-    if (lastSavedCacheSigRef.current[bucketKey] === signature) {
-      return;
-    }
     const timer = setTimeout(() => {
-      if (lastSavedCacheSigRef.current[bucketKey] === signature) return;
+      const latestRuntime = runtimeStore.getSnapshot(bucketKey);
+      const { state: compactState, outputs: compactOutputs, signature } =
+        buildCompactLocalCachePayload(latestRuntime);
+      if (
+        Object.keys(compactState).length === 0 &&
+        Object.keys(compactOutputs).length === 0
+      ) {
+        return;
+      }
+      if (lastSavedCacheSigRef.current[bucketKey] === signature) {
+        return;
+      }
       lastSavedCacheSigRef.current[bucketKey] = signature;
       onPersistLocalCacheRef.current?.(bucketKey, {
         state: compactState,
@@ -583,30 +610,77 @@ function SideDeckCanvas({
   const ctxRef = useRef(evalCtx);
   ctxRef.current = evalCtx;
 
-  // In-flight dedupe lock per (bucketKey, dataKey) so rapid intervals never pile up
+  // Lift :::section collapsed state per panel bucket so collapsed sections lazy-load their data:
+  // sources only when expanded and pause ticking again when collapsed.
+  const [sectionCollapsedByBucket, setSectionCollapsedByBucket] = useState<
+    Record<string, Record<string, boolean>>
+  >({});
+  const sectionCollapsed = sectionCollapsedByBucket[bucketKey] ?? {};
+  const handleToggleSection = useCallback(
+    (pathKey: string, nextCollapsed: boolean) => {
+      setSectionCollapsedByBucket((prev) => ({
+        ...prev,
+        [bucketKey]: {
+          ...(prev[bucketKey] ?? {}),
+          [pathKey]: nextCollapsed,
+        },
+      }));
+    },
+    [bucketKey],
+  );
+
+  const activeDataKeys = useMemo(() => {
+    if (!parsedPanel || !panel) return [];
+    return collectActiveDataKeys(parsedPanel, evalCtx, panel.id, sectionCollapsed);
+  }, [evalCtx, panel, parsedPanel, sectionCollapsed]);
+
+  const activeDataKeysRef = useRef<string[]>(activeDataKeys);
+  activeDataKeysRef.current = activeDataKeys;
+
+  const activeDataKeySig = layoutInfo.isTabVisible ? activeDataKeys.join("\u0000") : "";
+
+  // In-flight dedupe lock + per-key fetch timestamp (prevents rapid tab-switching spam)
   const inFlightKeysRef = useRef<Set<string>>(new Set());
+  const lastFetchedAtRef = useRef<Record<string, number>>({});
 
   const refreshData = useCallback(
     async (targetKeys?: string[]) => {
       if (!parsedPanel || !panel) return;
-      const targetSet =
+      const explicitTargets =
         targetKeys && targetKeys.length > 0 ? new Set(targetKeys) : null;
-      const entries = Object.entries(parsedPanel.dataSources).filter(
-        ([k, def]) => Boolean(def.command) && (!targetSet || targetSet.has(k)),
-      );
+      const fallbackActive =
+        !explicitTargets && activeDataKeysRef.current.length > 0
+          ? new Set(activeDataKeysRef.current)
+          : null;
+      const entries = Object.entries(parsedPanel.dataSources).filter(([k, def]) => {
+        if (!def.command) return false;
+        if (explicitTargets) return explicitTargets.has(k);
+        if (def.manual) return false;
+        return fallbackActive ? fallbackActive.has(k) : true;
+      });
       if (entries.length === 0) return;
 
+      const runnable = entries.filter(([key]) => !inFlightKeysRef.current.has(`${bucketKey}::${key}`));
+      if (runnable.length === 0) return;
+
+      for (const [key] of runnable) {
+        inFlightKeysRef.current.add(`${bucketKey}::${key}`);
+      }
+      runtimeStore.setDataLoadingBatch(
+        bucketKey,
+        runnable.map(([key]) => key),
+        true,
+      );
+
       await Promise.all(
-        entries.map(async ([key, def]) => {
+        runnable.map(async ([key, def]) => {
           const lockId = `${bucketKey}::${key}`;
-          if (inFlightKeysRef.current.has(lockId)) return;
-          inFlightKeysRef.current.add(lockId);
-          runtimeStore.setDataLoading(bucketKey, key, true);
           try {
             const latestCtx = ctxRef.current;
             const resolvedCmd = interpolateTemplate(def.command, latestCtx).trim();
             if (!resolvedCmd) {
               runtimeStore.setDataValue(bucketKey, key, "");
+              lastFetchedAtRef.current[lockId] = Date.now();
               return;
             }
             const resolvedCwd = def.cwd
@@ -617,42 +691,105 @@ function SideDeckCanvas({
               cwd: resolvedCwd,
               env: buildRuntimeEnv(latestCtx),
               timeoutMs: 15_000,
+              pollSessionKey: sessionKey,
             });
             const out = (res.stdout || res.stderr).trim();
             runtimeStore.setDataValue(bucketKey, key, out);
+            lastFetchedAtRef.current[lockId] = Date.now();
           } catch (err) {
             runtimeStore.setDataValue(
               bucketKey,
               key,
               err instanceof Error ? `err: ${err.message}` : "err",
             );
+            lastFetchedAtRef.current[lockId] = Date.now();
           } finally {
             inFlightKeysRef.current.delete(lockId);
           }
         }),
       );
     },
-    [bucketKey, panel, parsedPanel, runShell, workspaceDir],
+    [bucketKey, panel, parsedPanel, runShell, sessionKey, workspaceDir],
   );
 
-  useEffect(() => {
-    if (!parsedPanel || !panel) return;
-    void refreshData();
+  // Per-key lazy-load & timer reconciler:
+  // - Only fetches/ticks `data:` keys referenced by the currently visible tab/branch/expanded sections.
+  // - Pauses all timers when the Paseo tab or Explorer sidebar is hidden.
+  // - Preserves running timers for keys that remain visible across sub-tab switches (zero reset churn).
+  const activeTimersRef = useRef<
+    Map<string, { intervalMs: number; timer: ReturnType<typeof setInterval> }>
+  >(new Map());
+  const timerBucketRef = useRef<string>("");
 
-    const timers: ReturnType<typeof setInterval>[] = [];
-    for (const [key, def] of Object.entries(parsedPanel.dataSources)) {
-      if (def.intervalMs && def.intervalMs >= 1000 && def.command) {
-        timers.push(
-          setInterval(() => {
-            void refreshData([key]);
-          }, def.intervalMs),
-        );
+  useEffect(() => {
+    const timers = activeTimersRef.current;
+
+    // Switching panels/buckets resets all timers cleanly
+    if (timerBucketRef.current !== bucketKey) {
+      for (const entry of timers.values()) clearInterval(entry.timer);
+      timers.clear();
+      timerBucketRef.current = bucketKey;
+    }
+
+    if (!parsedPanel || !panel || !layoutInfo.isTabVisible) {
+      for (const entry of timers.values()) clearInterval(entry.timer);
+      timers.clear();
+      return;
+    }
+
+    const desiredKeys = activeDataKeySig ? activeDataKeySig.split("\u0000") : [];
+    const desiredSet = new Set(desiredKeys);
+
+    // 1. Stop timers for keys that are no longer visible (inactive :::if tab or collapsed :::section)
+    for (const [key, entry] of Array.from(timers.entries())) {
+      const def = parsedPanel.dataSources[key];
+      const nextInterval = def?.intervalMs && def.intervalMs >= 1000 && !def.manual ? def.intervalMs : 0;
+      if (!desiredSet.has(key) || entry.intervalMs !== nextInterval) {
+        clearInterval(entry.timer);
+        timers.delete(key);
       }
     }
+
+    // 2. Lazy-load newly visible keys (with staleness guard) & start timers for periodic keys
+    const toFetchNow: string[] = [];
+    const now = Date.now();
+    for (const key of desiredKeys) {
+      const def = parsedPanel.dataSources[key];
+      if (!def || !def.command || def.manual) continue;
+      const lockId = `${bucketKey}::${key}`;
+      const lastFetched = lastFetchedAtRef.current[lockId];
+
+      if (lastFetched === undefined) {
+        toFetchNow.push(key);
+      } else if (def.intervalMs && def.intervalMs >= 1000) {
+        const staleThreshold = Math.min(def.intervalMs, 5000);
+        if (now - lastFetched >= staleThreshold) {
+          toFetchNow.push(key);
+        }
+      }
+
+      if (def.intervalMs && def.intervalMs >= 1000 && !timers.has(key)) {
+        const timer = setInterval(() => {
+          void refreshData([key]);
+        }, def.intervalMs);
+        timers.set(key, { intervalMs: def.intervalMs, timer });
+      }
+    }
+
+    if (toFetchNow.length > 0) {
+      void refreshData(toFetchNow);
+    }
+  }, [activeDataKeySig, bucketKey, layoutInfo.isTabVisible, panel, parsedPanel, refreshData]);
+
+  // Clear all active timers on unmount
+  useEffect(() => {
     return () => {
-      for (const timer of timers) clearInterval(timer);
+      for (const entry of activeTimersRef.current.values()) {
+        clearInterval(entry.timer);
+      }
+      activeTimersRef.current.clear();
     };
-  }, [bucketKey, panel, parsedPanel, refreshData]);
+  }, []);
 
   const [pendingConfirm, setPendingConfirm] = useState<{
     title: string;
@@ -994,9 +1131,27 @@ function SideDeckCanvas({
               compact,
               bucketKey,
               panelDir: panel.dir,
+              workspaceId,
               workspaceDir,
               ctx: evalCtx,
               runtime,
+              paseo,
+              workspaceLayout,
+              activeAgent: activeAgent
+                ? {
+                    id: activeAgent.id,
+                    title: activeAgent.title,
+                    status: activeAgent.status,
+                    provider: activeAgent.provider,
+                    model: activeAgent.model,
+                    currentModeId: activeAgent.currentModeId,
+                    thinkingOptionId: activeAgent.thinkingOptionId,
+                    cwd: activeAgent.cwd,
+                  }
+                : null,
+              getComposers,
+              sectionCollapsed,
+              onToggleSection: handleToggleSection,
               t,
               onTriggerButton: triggerButton,
               onRunSteps: runSteps,
@@ -1469,6 +1624,7 @@ export function createSideDeckPanelComponent(
           theme={theme}
           compact={layout.compact}
           workspaceId={workspaceId}
+          tabId={tab.id}
           panel={selectedPanel}
           getComposers={getComposers}
           localCache={tabState.localCache}
@@ -1749,6 +1905,7 @@ export function createSideDeckFilePanelComponent(
         theme={theme}
         compact={layout.compact}
         workspaceId={workspaceId}
+        tabId={tab.id}
         panel={panelRecord}
         subscribeShell={subscribeShell}
         getComposers={getComposers}

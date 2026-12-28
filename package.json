@@ -1,8 +1,8 @@
 {
   "name": "paseo-side-deck",
   "private": true,
-  "version": "0.3.2",
-  "description": "Markdown-superset (.panel) control decks in the Explorer sidebar with live session runtime",
+  "version": "0.4.0",
+  "description": "Turn Markdown into a live sidebar control deck for Paseo: buttons, model picker, chat, and metrics in one .panel file.",
   "license": "MIT",
   "files": [
     "paseo-plugin.json",
@@ -19,7 +19,8 @@
     "docs/",
     "skills/",
     "scripts/",
-    "assets/"
+    "assets/",
+    "examples/"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit"

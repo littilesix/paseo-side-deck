@@ -1,0 +1,45 @@
+---
+title: Session Console
+icon: MessagesSquare
+description: Pick a session, chat with it, start a new one or switch its model from one sidebar deck.
+refresh: manual
+state:
+  picked: ""
+  picked_title: ""
+  picked_host: ""
+  picked_provider: ""
+  picked_model: ""
+  picked_status: ""
+  picked_cwd: ""
+  model: ""
+  model_provider: ""
+  model_model: ""
+  model_thinking: ""
+  model_mode: ""
+---
+
+:::metrics
+- Focused session: {{badge: agent.status}}
+- Session: {{agent.title || "none"}}
+- Model: {{agent.model || "-"}}
+:::
+
+### Pick a session
+
+:::session key=picked title="Target session" group=status show=all
+
+### Talk to the focused session
+
+:::composer key=prompt title="Quick prompt" target=session model=true placeholder="Ask the active session..."
+
+### Start a new session
+
+:::controls
+- model "Model for the new session": model(thinking=true, mode=true, profiles=true)
+:::
+
+:::composer key=spawn title="New session" target=new modelKey=model mode=true send="Start"
+
+### Embedded chat
+
+:::chat agent="{{state.picked}}" host="{{state.picked_host}}" title="{{state.picked_title || 'Picked chat'}}" height=360 composer=all
